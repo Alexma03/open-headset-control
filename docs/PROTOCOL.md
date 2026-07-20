@@ -1,0 +1,66 @@
+# Protocolo y transporte
+
+## Alcance
+
+Esta documentación describe únicamente la implementación original visible en el repositorio. No incluye volcados, aplicaciones de terceros ni identificadores de dispositivos reales.
+
+## Elección del transporte
+
+La app usa Bluetooth Classic RFCOMM/SPP sobre dispositivos ya emparejados. Este camino se eligió porque ofrece un stream bidireccional estable para BMAP y evita que la conexión normal dependa de discovery BLE, asociación en la nube o una cuenta.
+
+`SppTransport` intenta, en orden:
+
+1. Socket seguro con el UUID estándar SPP.
+2. Socket inseguro con el mismo UUID.
+3. Canal RFCOMM 2 mediante el método de plataforma disponible por reflexión.
+
+Antes de conectar intenta cancelar discovery. La ausencia de `BLUETOOTH_SCAN` se tolera porque no es necesario para enumerar dispositivos bonded.
+
+## Framing BMAP
+
+Un paquete se representa como:
+
+```text
+[fblock:1][function:1][operator:1][payloadLength:1][payload:N]
+```
+
+El tamaño máximo del payload producido por `BmapProtocol.packet` es 255 bytes. `parseAll` acepta varias respuestas concatenadas y deja de parsear ante una trama incompleta; no debe interpretar bytes truncados como una respuesta válida.
+
+Los operadores implementados incluyen GET, SET, SETGET, STATUS, ERROR, START, RESULT y PROCESSING. `BmapClient.request` correlaciona primero por fblock y function; si no existe coincidencia usa el primer paquete parseado.
+
+## Modelo de transacción
+
+`ByteTransport.sendRecv` representa una solicitud y su respuesta. `SppTransport` protege el stream con un lock para evitar que dos coroutines mezclen bytes. La lectura inicial tiene timeout y ciertas funciones con múltiples paquetes usan `drain = true` durante una ventana corta.
+
+No conviertas este modelo en llamadas paralelas sin añadir primero correlación y buffering explícitos.
+
+## Direcciones conocidas
+
+`WolverineAddrs` centraliza los pares fblock/function usados por el modelo objetivo. No dupliques estos números fuera de `BmapProtocol.kt`.
+
+Las operaciones actuales cubren:
+
+- Identidad, firmware y batería.
+- Modo y ajustes de audio.
+- EQ, volumen, multipoint y shortcut.
+- Lista de dispositivos, fuente activa, routing y modo pairing.
+
+Los payloads se validan o limitan antes de serializar: CNC `0..10`, espacial `0..2`, EQ `-10..10` y volumen según el máximo informado.
+
+## Lectura tolerante y escritura conservadora
+
+`snapshot()` trata cada lectura secundaria de forma independiente: una capacidad ausente produce `null` o una colección vacía sin perder todo el snapshot. Identidad, firmware y batería también tienen valores seguros si una consulta falla.
+
+Las mutaciones lanzan `IOException` ante una respuesta BMAP de error. Después de cada escritura, `HeadsetSession` solicita un snapshot completo: el estado mostrado debe provenir del dispositivo, no de una actualización optimista.
+
+## Cómo extender el protocolo
+
+1. Añade la dirección una sola vez en el objeto apropiado.
+2. Implementa parsing/serialización como función pequeña y determinista.
+3. Expón una operación de alto nivel en `BmapClient`.
+4. Añade `HeadsetCommand` si la operación cambia estado.
+5. Cablea la operación en `HeadsetSession`, no directamente en Compose.
+6. Cubre framing, rangos, errores y parsing con `FakeByteTransport`.
+7. Marca su evidencia real en `STATUS.md`.
+
+Nunca copies payloads de registros que contengan direcciones o nombres reales a fixtures públicos; usa valores sintéticos como `10:20:30:40:50:60`.
