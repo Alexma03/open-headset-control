@@ -17,7 +17,7 @@ Aplicación Android de código abierto para controlar directamente unos **Bose Q
 - Temas claro, oscuro y automático con barras del sistema accesibles.
 - Reconexión automática al último dispositivo utilizado.
 
-Algunas opciones dependen de las capacidades y del firmware de los auriculares. La calibración avanzada continúa en desarrollo.
+Algunas opciones dependen de las capacidades y del firmware de los auriculares. Consulta el [estado de implementación](docs/STATUS.md): no todos los comandos escritos están validados todavía sobre todas las versiones de hardware y la calibración avanzada continúa en desarrollo.
 
 ## Arquitectura
 
@@ -27,6 +27,16 @@ Algunas opciones dependen de las capacidades y del firmware de los auriculares. 
 | `:app` | Adaptador Android Bluetooth, persistencia local e interfaz Compose. |
 
 La lógica del dispositivo se mantiene separada de Android mediante `ByteTransport`, `DeviceDirectory` y `HeadsetSession`. Esto permite probar el protocolo en la JVM y deja abierta la posibilidad de añadir otros clientes en el futuro.
+
+## Documentación
+
+- [Arquitectura](docs/ARCHITECTURE.md)
+- [Protocolo y transporte](docs/PROTOCOL.md)
+- [Desarrollo local](docs/DEVELOPMENT.md)
+- [Estrategia de pruebas](docs/TESTING.md)
+- [Estado, limitaciones y roadmap](docs/STATUS.md)
+- [Instrucciones para agentes de código](AGENTS.md)
+- [Decisiones de arquitectura](docs/decisions/)
 
 ## Requisitos
 

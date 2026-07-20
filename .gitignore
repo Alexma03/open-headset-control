@@ -16,5 +16,9 @@ local.properties
 
 # RE / tools locales (~1GB) — ver research/README.md
 /research/
-/docs/
+/docs/bose-music-descubrimientos.md
+/docs/dispositivo-bose-alex.md
+/docs/screen-*.png
+/docs/adr/
+/docs/wayfinder/
 /CONTEXT.md
