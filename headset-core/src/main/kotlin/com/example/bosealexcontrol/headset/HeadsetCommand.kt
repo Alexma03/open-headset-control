@@ -24,5 +24,9 @@ sealed class HeadsetCommand {
 
   data class RouteTo(val mac: String) : HeadsetCommand()
 
+  data class ConnectSource(val mac: String) : HeadsetCommand()
+
+  data class DisconnectSource(val mac: String) : HeadsetCommand()
+
   data object EnterPairing : HeadsetCommand()
 }

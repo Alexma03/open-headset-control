@@ -65,7 +65,13 @@ Solo devuelve dispositivos bonded. La app no hace discovery BLE y no solicita `B
 ### `HeadsetSession`
 
 - Nunca publica `connected = true` antes de conectar y obtener un snapshot inicial.
-- Una mutación correcta vuelve a leer el snapshot en vez de asumir el nuevo valor.
+- Una mutación publica inmediatamente una proyección optimista localizada y mantiene la UI
+  interactiva. Las escrituras y sus confirmaciones se serializan; la relectura del dispositivo
+  reconcilia el estado sin pisar una intención posterior. Pairing no fuerza lectura posterior.
+  Multipunto y conexiones de fuentes usan una relectura estricta;
+  solo reabren SPP cuando esa lectura detecta que el firmware interrumpió el transporte.
+- Una lista de fuentes temporalmente vacía después de una mutación no sustituye un snapshot
+  anterior no vacío: se trata como interrupción recuperable.
 - Cualquier fallo de conexión limpia cliente y transporte.
 - El último dispositivo elegido y la preferencia de autoconexión se guardan mediante `SessionSettings`.
 - Las operaciones sin cliente activo no envían comandos.

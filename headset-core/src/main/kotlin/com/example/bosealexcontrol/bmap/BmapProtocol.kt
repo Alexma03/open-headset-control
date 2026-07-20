@@ -71,6 +71,8 @@ object WolverineAddrs {
   val BUTTONS = 1 to 9
   val MULTIPOINT = 1 to 10
   val BATTERY = 2 to 2
+  val CONNECT_DEVICE = 4 to 1
+  val DISCONNECT_DEVICE = 4 to 2
   val LIST_DEVICES = 4 to 4
   val DEVICE_INFO = 4 to 5
   val ROUTING = 4 to 12
@@ -172,16 +174,20 @@ data class DeviceSnapshot(
 )
 
 object ModeNames {
+  /** Modos base cuyos indices estan confirmados para esta familia. */
   val OPTIONS =
     listOf(
       0 to "Quiet",
       1 to "Aware",
       2 to "Immersion",
-      3 to "Cinema",
-      4 to "Home",
     )
 
-  fun name(index: Int): String = OPTIONS.firstOrNull { it.first == index }?.second ?: "Modo $index"
+  /** Cinema se reconoce al leerlo, pero no se ofrece para escritura sin capacidades del firmware. */
+  fun name(index: Int): String =
+    when (index) {
+      3 -> "Cinema"
+      else -> OPTIONS.firstOrNull { it.first == index }?.second ?: "Modo $index"
+    }
 }
 
 object ShortcutActions {

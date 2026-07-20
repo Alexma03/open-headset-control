@@ -26,7 +26,7 @@ class AndroidDeviceDirectory(context: Context) : DeviceDirectory {
   override fun openTransport(address: String): ByteTransport {
     val device =
       finder.bondedDevices().firstOrNull { it.address.equals(address, ignoreCase = true) }
-        ?: error("Dispositivo $address no esta bonded")
+        ?: error("El dispositivo seleccionado no esta emparejado")
     return SppTransport(device, cancelDiscovery = finder::cancelDiscovery)
   }
 }

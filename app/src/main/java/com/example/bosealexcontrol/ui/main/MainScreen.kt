@@ -531,7 +531,7 @@ private fun SheetBody(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
 private fun ModesPanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
   SheetHeading(
     title = "Modos",
-    description = "Cambia el perfil de escucha guardado en tus auriculares.",
+    description = "Cambia entre los modos base confirmados por el auricular.",
   )
   FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
     ModeNames.OPTIONS.forEach { (index, label) ->
@@ -657,32 +657,43 @@ private fun EqPanel(model: ShellModel, onIntent: (ShellIntent) -> Unit, disabled
 
 @Composable
 private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
+  val sourceDevices =
+    model.full.pairedDevices.filterNot { device ->
+      device.mac.equals(model.connection.selectedAddress, ignoreCase = true)
+    }
   SheetHeading(
     title = "Fuente y multipunto",
-    description = "Consulta las fuentes enlazadas y actualiza el estado de conexión.",
+    description = "El auricular actualiza estas conexiones automáticamente mientras la pantalla está abierta.",
   )
   SettingSwitchRow(
     title = "Multipunto",
-    subtitle = "Permite mantener dos fuentes conectadas",
+    subtitle = "Permite conectar dos fuentes a la vez y alternar entre ellas",
     checked = model.full.multipoint == true,
     enabled = !model.busy && model.connection.phase == ConnectionPhase.Connected,
     onCheckedChange = { onIntent(ShellIntent.Apply(HeadsetCommand.SetMultipoint(it))) },
   )
-  if (model.full.pairedDevices.isNotEmpty()) {
-    Text("Fuentes guardadas", style = MaterialTheme.typography.titleMedium)
-    model.full.pairedDevices.forEach { device ->
-      val isActive = device.mac.equals(model.full.activeSourceMac, ignoreCase = true)
+  if (model.statusMessage != "OK" && model.statusMessage != "Conectado por BMAP/SPP") {
+    Text(
+      model.statusMessage,
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+  }
+  if (sourceDevices.isNotEmpty()) {
+    Text("Fuentes del auricular", style = MaterialTheme.typography.titleMedium)
+    sourceDevices.forEach { device ->
+      val command =
+        if (device.connected) HeadsetCommand.DisconnectSource(device.mac)
+        else HeadsetCommand.ConnectSource(device.mac)
       Surface(
-        color =
-          if (isActive) MaterialTheme.colorScheme.primaryContainer
-          else MaterialTheme.colorScheme.surfaceVariant,
+        color = MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(18.dp),
         modifier =
           Modifier
             .fillMaxWidth()
             .clickable(
-              enabled = !model.busy && !isActive,
-              onClick = { onIntent(ShellIntent.Apply(HeadsetCommand.RouteTo(device.mac))) },
+              enabled = !model.busy && model.connection.phase == ConnectionPhase.Connected,
+              onClick = { onIntent(ShellIntent.Apply(command)) },
             ),
       ) {
         Row(
@@ -694,52 +705,40 @@ private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
           Column(modifier = Modifier.weight(1f)) {
             Text(device.name, style = MaterialTheme.typography.titleMedium)
             Text(
-              if (isActive || device.connected) "Conectada" else device.mac,
+              if (device.connected) "Conectada al auricular" else "No conectada al auricular",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-          if (!isActive) Icon(Icons.Outlined.ChevronRight, contentDescription = null)
+          Switch(
+            checked = device.connected,
+            enabled = !model.busy && model.connection.phase == ConnectionPhase.Connected,
+            onCheckedChange = { onIntent(ShellIntent.Apply(command)) },
+          )
         }
       }
     }
+    Text(
+      "Conectada significa que el auricular mantiene esa fuente enlazada ahora. " +
+        "Para cambiar el audio, pausa una fuente y reproduce en la otra; Windows puede seguir mostrando “Conectado” aunque no ocupe una conexión multipunto.",
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+  } else {
+    Text(
+      "El auricular no ha informado de fuentes guardadas.",
+      style = MaterialTheme.typography.bodyMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
   }
-  Surface(
-    color = MaterialTheme.colorScheme.surfaceVariant,
-    shape = RoundedCornerShape(18.dp),
-    modifier = Modifier.fillMaxWidth(),
+  TextButton(
+    onClick = {
+      onIntent(ShellIntent.CollapseSheet)
+      onIntent(ShellIntent.OpenModal(ModalDestination.Pairing))
+    },
+    enabled = model.connection.phase == ConnectionPhase.Connected,
   ) {
-    Row(
-      modifier = Modifier.padding(16.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Icon(Icons.Outlined.Devices, contentDescription = null)
-      Spacer(Modifier.width(12.dp))
-      Column(modifier = Modifier.weight(1f)) {
-        Text("Auriculares actuales", style = MaterialTheme.typography.titleMedium)
-        Text(
-          model.connection.selectedAddress ?: "Sin dispositivo seleccionado",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
-    }
-  }
-  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    TextButton(onClick = { onIntent(ShellIntent.Refresh) }, enabled = !model.busy) {
-      Icon(Icons.Outlined.Refresh, contentDescription = null)
-      Spacer(Modifier.width(6.dp))
-      Text("Actualizar")
-    }
-    TextButton(
-      onClick = {
-        onIntent(ShellIntent.CollapseSheet)
-        onIntent(ShellIntent.OpenModal(ModalDestination.Pairing))
-      },
-      enabled = model.connection.phase == ConnectionPhase.Connected,
-    ) {
-      Text("Emparejar otro")
-    }
+    Text("Emparejar otro")
   }
 }
 
@@ -874,7 +873,10 @@ private fun SettingsSheet(
       Text("Dispositivo", style = MaterialTheme.typography.titleMedium)
       SettingValue("Nombre", model.product.name)
       SettingValue("Firmware", model.product.firmware.ifBlank { "No disponible" })
-      SettingValue("Dirección", model.connection.selectedAddress ?: "No seleccionada")
+      SettingValue(
+        "Estado",
+        if (model.connection.selectedAddress == null) "No seleccionado" else "Seleccionado",
+      )
     }
 
     if (model.connection.phase == ConnectionPhase.Connected) {
@@ -995,7 +997,7 @@ private fun DevicePickerModal(
           Column(modifier = Modifier.weight(1f)) {
             Text(device.name, style = MaterialTheme.typography.titleMedium)
             Text(
-              device.address,
+              "Emparejado en Android",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

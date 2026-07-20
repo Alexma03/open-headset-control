@@ -44,12 +44,12 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
 
   fun multipointEnabled(): Boolean {
     val payload = get(WolverineAddrs.MULTIPOINT)
-    return payload.isNotEmpty() && (payload[0].toInt() and 0x02) != 0
+    return payload.isNotEmpty() && (payload[0].toInt() and 0x01) != 0
   }
 
   fun volume(): VolumeInfo {
     val payload = get(WolverineAddrs.VOLUME)
-    if (payload.isEmpty()) return VolumeInfo(0, 31, false)
+    if (payload.isEmpty()) return VolumeInfo(0, ANDROID_VOLUME_MAX, false)
     // SimpleVolumeInfo-like: target, actual, muted...
     val level =
       when {
@@ -62,7 +62,12 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
         payload.size >= 5 -> payload[4].toInt() and 0xFF
         else -> 31
       }.coerceAtLeast(1)
-    return VolumeInfo(level.coerceIn(0, max), max, muted)
+    val nativeLevel = level.coerceIn(0, max)
+    return if (max == BMAP_VOLUME_MAX) {
+      VolumeInfo(bmapVolumeToAndroid(nativeLevel), ANDROID_VOLUME_MAX, muted)
+    } else {
+      VolumeInfo(nativeLevel, max, muted)
+    }
   }
 
   fun shortcut(): ButtonMapping? {
@@ -115,13 +120,16 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     val raw =
       transport.sendRecv(
         BmapProtocol.packet(fb, fn, BmapProtocol.OP_GET, macBytes),
-        drain = true,
       )
     val packets = BmapProtocol.parseAll(raw)
     val payload =
       packets
-        .firstOrNull {
-          it.fblock == fb && it.func == fn && !it.isError && it.payload.size >= 9
+        .lastOrNull {
+          it.fblock == fb &&
+            it.func == fn &&
+            !it.isError &&
+            it.payload.size >= 9 &&
+            it.payload.copyOfRange(0, 6).contentEquals(macBytes)
         }
         ?.payload
         ?: return null
@@ -140,7 +148,13 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
   fun setMode(index: Int, announce: Boolean = false) {
     val (fb, fn) = WolverineAddrs.CURRENT_MODE
     val resp =
-      request(fb, fn, BmapProtocol.OP_START, byteArrayOf(index.toByte(), if (announce) 1 else 0))
+      request(
+        fb,
+        fn,
+        BmapProtocol.OP_START,
+        byteArrayOf(index.toByte(), if (announce) 1 else 0),
+        drain = true,
+      )
     if (resp.isError) throw IOException("Cambio de modo fallo")
   }
 
@@ -182,19 +196,22 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
 
   fun setMultipoint(enabled: Boolean) {
     val (fb, fn) = WolverineAddrs.MULTIPOINT
-    val resp = request(fb, fn, BmapProtocol.OP_SETGET, byteArrayOf(if (enabled) 1 else 0))
+    val resp = request(fb, fn, BmapProtocol.OP_SETGET, byteArrayOf(if (enabled) 0x01 else 0x00))
     if (resp.isError) throw IOException("Multipoint fallo")
   }
 
   fun setVolume(level: Int) {
-    val info = runCatching { volume() }.getOrDefault(VolumeInfo(level, 31, false))
+    val info =
+      runCatching { volume() }
+        .getOrDefault(VolumeInfo(level, ANDROID_VOLUME_MAX, false))
     val v = level.coerceIn(0, info.max)
+    val nativeValue = if (info.max == ANDROID_VOLUME_MAX) androidVolumeToBmap(v) else v
     val (fb, fn) = WolverineAddrs.VOLUME
     // Prefer SETGET with target volume byte
-    val resp = request(fb, fn, BmapProtocol.OP_SETGET, byteArrayOf(v.toByte()))
+    val resp = request(fb, fn, BmapProtocol.OP_SETGET, byteArrayOf(nativeValue.toByte()))
     if (resp.isError) {
       // fallback SET
-      val resp2 = request(fb, fn, BmapProtocol.OP_SET, byteArrayOf(v.toByte()))
+      val resp2 = request(fb, fn, BmapProtocol.OP_SET, byteArrayOf(nativeValue.toByte()))
       if (resp2.isError) throw IOException("Volumen fallo")
     }
   }
@@ -216,13 +233,52 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     val macBytes = macToBytes(mac) ?: throw IOException("MAC invalida")
     val (fb, fn) = WolverineAddrs.ROUTING
     val payload = byteArrayOf(0x82.toByte()) + macBytes
-    val resp = request(fb, fn, BmapProtocol.OP_START, payload)
+    val resp =
+      request(
+        fb,
+        fn,
+        BmapProtocol.OP_START,
+        payload,
+        drain = true,
+        requireTerminal = true,
+      )
     if (resp.isError) throw IOException("Routing fallo")
+    val confirmedMac =
+      when (resp.operator) {
+        BmapProtocol.OP_RESULT -> resp.payload.takeIf { it.size >= 7 }?.copyOfRange(1, 7)
+        BmapProtocol.OP_STATUS -> resp.payload.takeIf { it.size >= 8 }?.copyOfRange(2, 8)
+        else -> null
+      }
+    if (confirmedMac == null || !confirmedMac.contentEquals(macBytes)) {
+      throw IOException("El auricular no confirmo el cambio de fuente")
+    }
+  }
+
+  fun connectDevice(mac: String) {
+    val macBytes = macToBytes(mac) ?: throw IOException("MAC invalida")
+    val (fb, fn) = WolverineAddrs.CONNECT_DEVICE
+    val resp = request(fb, fn, BmapProtocol.OP_START, byteArrayOf(0) + macBytes, drain = true)
+    if (resp.isError) throw IOException("Conexion de fuente fallo")
+  }
+
+  fun disconnectDevice(mac: String) {
+    val macBytes = macToBytes(mac) ?: throw IOException("MAC invalida")
+    val (fb, fn) = WolverineAddrs.DISCONNECT_DEVICE
+    val resp = request(fb, fn, BmapProtocol.OP_START, macBytes, drain = true)
+    if (resp.isError) throw IOException("Desconexion de fuente fallo")
   }
 
   fun enterPairing() {
     val (fb, fn) = WolverineAddrs.PAIRING
-    val resp = request(fb, fn, BmapProtocol.OP_START, byteArrayOf(0x01))
+    val resp =
+      request(
+        fb,
+        fn,
+        BmapProtocol.OP_START,
+        byteArrayOf(0x01),
+        drain = true,
+        requireTerminal = true,
+      )
     if (resp.isError) throw IOException("Pairing mode fallo")
   }
 
@@ -299,8 +355,7 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     val mac = formatMac(payload.copyOfRange(0, 6))
     val flags = payload[6].toInt() and 0xFF
     val connected = flags and 0x01 != 0
-    val isBose = (flags shr 2) and 0x01 != 0
-    val nameStart = if (isBose) 10 else 9
+    val nameStart = 9
     val name =
       if (payload.size > nameStart) {
         payload
@@ -328,6 +383,12 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     }
   }
 
+  private fun bmapVolumeToAndroid(level: Int): Int =
+    if (level == 0) 0 else (level - 1).coerceIn(0, ANDROID_VOLUME_MAX)
+
+  private fun androidVolumeToBmap(level: Int): Int =
+    if (level == 0) 0 else (level + 1).coerceIn(0, BMAP_VOLUME_MAX)
+
   private fun get(addr: Pair<Int, Int>): ByteArray {
     val resp = request(addr.first, addr.second, BmapProtocol.OP_GET)
     if (resp.isError) {
@@ -342,11 +403,24 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     func: Int,
     operator: Int,
     payload: ByteArray = ByteArray(0),
+    drain: Boolean = false,
+    requireTerminal: Boolean = false,
   ): BmapPacket {
     val packet = BmapProtocol.packet(fblock, func, operator, payload)
-    val raw = transport.sendRecv(packet)
+    val raw = transport.sendRecv(packet, drain = drain)
     val parsed = BmapProtocol.parseAll(raw)
     if (parsed.isEmpty()) throw IOException("Respuesta BMAP vacia/truncada")
-    return parsed.firstOrNull { it.fblock == fblock && it.func == func } ?: parsed.first()
+    val matching = parsed.filter { it.fblock == fblock && it.func == func }
+    if (matching.isEmpty()) throw IOException("Respuesta BMAP no correlacionada")
+    val terminal = matching.lastOrNull { it.operator != BmapProtocol.OP_PROCESSING }
+    if (requireTerminal && terminal == null) {
+      throw IOException("Operacion BMAP sin resultado final")
+    }
+    return terminal ?: matching.last()
+  }
+
+  private companion object {
+    const val BMAP_VOLUME_MAX = 31
+    const val ANDROID_VOLUME_MAX = 30
   }
 }

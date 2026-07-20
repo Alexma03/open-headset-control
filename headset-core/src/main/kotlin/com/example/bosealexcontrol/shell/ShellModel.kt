@@ -46,7 +46,7 @@ data class ProductChrome(
 
 data class QuickControlsChrome(
   val volumeLevel: Int = 0,
-  val volumeMax: Int = 31,
+  val volumeMax: Int = 30,
   val modeIndex: Int? = null,
   val modeName: String? = null,
   val ancOn: Boolean? = null,

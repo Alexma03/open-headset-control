@@ -21,6 +21,10 @@ Cubren actualmente:
 - Framing y parsing básico BMAP.
 - Round-trip de `AudioSettings`.
 - Proyección de un snapshot completo mediante `FakeByteTransport`.
+- Payloads de multipunto, conexión/desconexión de fuentes y resultados terminales de pairing/routing.
+- Correlación estricta: notificaciones ajenas, PROCESSING y respuestas tardías de otro dispositivo.
+- Reconexión de `HeadsetSession` solo cuando la relectura estricta detecta un corte de transporte.
+- Proyección optimista inmediata de mutaciones sin activar un estado global de carga.
 
 Al añadir una operación BMAP, prueba respuestas válidas, truncadas, de error y valores límite. Los fixtures deben usar nombres y direcciones sintéticos.
 
@@ -38,7 +42,7 @@ Este es el mínimo para cualquier cambio funcional. El APK resultante aparece ba
 .\gradlew.bat connectedDebugAndroidTest
 ```
 
-Las pruebas Compose cubren presencia del producto, ausencia del sheet inactivo, acceso a Apariencia y valores iniciales de EQ. Amplíalas para navegación, semántica y regresiones visuales de comportamiento; no dependen de un casco real.
+Las pruebas Compose cubren presencia del producto, ausencia del sheet inactivo, acceso a Apariencia, valores iniciales de EQ y estados conectada/no conectada de las fuentes sin direcciones ni una fuente de audio inferida. No dependen de un casco real.
 
 ## Matriz manual de UI
 

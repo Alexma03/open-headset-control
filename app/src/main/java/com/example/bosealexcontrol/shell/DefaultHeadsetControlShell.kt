@@ -5,6 +5,8 @@ import com.example.bosealexcontrol.headset.HeadsetCommand
 import com.example.bosealexcontrol.headset.HeadsetSession
 import com.example.bosealexcontrol.headset.HeadsetState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,13 +15,14 @@ import kotlinx.coroutines.launch
 
 class DefaultHeadsetControlShell(
   private val session: HeadsetSession,
-  scope: CoroutineScope,
+  private val scope: CoroutineScope,
 ) : HeadsetControlShell {
   private val _model = MutableStateFlow(ShellModel())
   override val model: StateFlow<ShellModel> = _model.asStateFlow()
 
   private var sheetNav = SheetChrome()
   private var modal: ModalChrome? = null
+  private var sourceRefreshJob: Job? = null
 
   init {
     scope.launch {
@@ -50,14 +53,17 @@ class DefaultHeadsetControlShell(
             anchor = SheetAnchor.Expanded,
           )
         republish()
+        updateSourceRefresh()
       }
       is ShellIntent.SetSheetAnchor -> {
         sheetNav = sheetNav.copy(anchor = intent.anchor)
         republish()
+        updateSourceRefresh()
       }
       ShellIntent.CollapseSheet -> {
         sheetNav = sheetNav.copy(anchor = SheetAnchor.Peek)
         republish()
+        updateSourceRefresh()
       }
       is ShellIntent.OpenModal -> {
         modal = ModalChrome(intent.destination)
@@ -71,7 +77,22 @@ class DefaultHeadsetControlShell(
   }
 
   override fun close() {
-    // Session lifecycle owned by ViewModel
+    sourceRefreshJob?.cancel()
+  }
+
+  private fun updateSourceRefresh() {
+    sourceRefreshJob?.cancel()
+    if (sheetNav.destination != SheetDestination.Source || sheetNav.anchor != SheetAnchor.Expanded) {
+      sourceRefreshJob = null
+      return
+    }
+    sourceRefreshJob =
+      scope.launch {
+        while (true) {
+          delay(SOURCE_REFRESH_INTERVAL_MS)
+          if (!session.state.value.busy) session.refreshSources()
+        }
+      }
   }
 
   private fun republish() {
@@ -114,7 +135,14 @@ class DefaultHeadsetControlShell(
             )
           ShellTileId.Source ->
             tile.copy(
-              badge = snap?.pairedDevices?.firstOrNull { it.mac == snap.activeSourceMac }?.name,
+              badge =
+                snap?.pairedDevices
+                  ?.firstOrNull { it.mac.equals(snap.activeSourceMac, ignoreCase = true) }
+                  ?.name
+                  ?: snap?.pairedDevices
+                    ?.count { it.connected }
+                    ?.takeIf { it > 0 }
+                    ?.let { count -> "$count conectada${if (count == 1) "" else "s"}" },
             )
           ShellTileId.Shortcut -> tile.copy(badge = snap?.shortcut?.actionName)
           ShellTileId.Calibration -> tile.copy(badge = "Próximamente")
@@ -138,7 +166,7 @@ class DefaultHeadsetControlShell(
       quick =
         QuickControlsChrome(
           volumeLevel = snap?.volume?.level ?: 0,
-          volumeMax = snap?.volume?.max ?: 31,
+          volumeMax = snap?.volume?.max ?: 30,
           modeIndex = snap?.modeIndex,
           modeName = snap?.modeName,
           ancOn = snap?.ancOn,
@@ -160,5 +188,9 @@ class DefaultHeadsetControlShell(
       busy = state.busy,
       statusMessage = state.statusMessage,
     )
+  }
+
+  private companion object {
+    const val SOURCE_REFRESH_INTERVAL_MS = 10_000L
   }
 }
