@@ -1,36 +1,70 @@
 package com.example.bosealexcontrol.ui.main
 
+import android.app.Activity
 import android.app.Application
+import android.content.Intent
+import android.content.IntentSender
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
-import com.example.bosealexcontrol.bluetooth.AndroidDeviceDirectory
-import com.example.bosealexcontrol.data.AndroidSessionSettings
-import com.example.bosealexcontrol.headset.HeadsetSession
-import com.example.bosealexcontrol.shell.DefaultHeadsetControlShell
-import com.example.bosealexcontrol.shell.HeadsetControlShell
+import com.example.bosealexcontrol.HeadsetApplication
+import com.example.bosealexcontrol.runtime.HeadsetRuntime
 import com.example.bosealexcontrol.shell.ShellIntent
 import com.example.bosealexcontrol.shell.ShellModel
 import kotlinx.coroutines.flow.StateFlow
 
-/** Adapter Android: sesión + shell de presentación. */
+/** Adapter Android: observa el runtime de proceso; no posee ni cierra la sesión BMAP. */
 class HeadsetViewModel(application: Application) : AndroidViewModel(application) {
-  private val session =
-    HeadsetSession(
-      directory = AndroidDeviceDirectory(application),
-      settings = AndroidSessionSettings(application),
-      scope = viewModelScope,
-    )
+  private val runtime: HeadsetRuntime =
+    (application as HeadsetApplication).headsetRuntime
 
-  private val shell: HeadsetControlShell =
-    DefaultHeadsetControlShell(session = session, scope = viewModelScope)
+  val model: StateFlow<ShellModel> = runtime.model
 
-  val model: StateFlow<ShellModel> = shell.model
+  fun dispatch(intent: ShellIntent) = runtime.dispatch(intent)
 
-  fun dispatch(intent: ShellIntent) = shell.dispatch(intent)
+  fun companionSupported(): Boolean = runtime.companionPresence().isSupported()
 
-  override fun onCleared() {
-    shell.close()
-    session.close()
-    super.onCleared()
+  fun requestCompanionAssociation(
+    activity: Activity,
+    onChooser: (IntentSender) -> Unit,
+    onFailure: (CharSequence?) -> Unit,
+  ) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+      onFailure("Requiere Android 8+")
+      return
+    }
+    val address = runtime.selectedAddress()
+    if (address.isNullOrBlank()) {
+      onFailure("Elige un dispositivo bonded")
+      return
+    }
+    runtime.companionPresence().requestAssociation(activity, address, onChooser, onFailure)
   }
+
+  fun onCompanionAssociationResult(data: Intent?) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val address =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        data
+          ?.getParcelableExtra(
+            android.companion.CompanionDeviceManager.EXTRA_ASSOCIATION,
+            android.companion.AssociationInfo::class.java,
+          )
+          ?.deviceMacAddress
+          ?.toString()
+      } else {
+        @Suppress("DEPRECATION")
+        data
+          ?.getParcelableExtra<android.bluetooth.BluetoothDevice>(
+            android.companion.CompanionDeviceManager.EXTRA_DEVICE,
+          )
+          ?.address
+      }
+    val fallback = runtime.selectedAddress()
+    runtime.companionPresence().onAssociationResult(address ?: fallback)
+    runtime.refreshCompanionReady()
+  }
+
+  fun refreshLocalMediaAccess() = runtime.refreshLocalMediaAccess()
+
+  fun localMediaAccessSettingsIntent() = runtime.localMediaAccessSettingsIntent()
 }

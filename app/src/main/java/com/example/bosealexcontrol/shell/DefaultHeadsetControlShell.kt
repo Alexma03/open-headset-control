@@ -46,6 +46,7 @@ class DefaultHeadsetControlShell(
         session.refreshBonded(triggerAutoConnect = intent.triggerAutoConnect)
       is ShellIntent.SelectDevice -> session.selectDevice(intent.address)
       is ShellIntent.SetAutoConnect -> session.setAutoConnect(intent.enabled)
+      is ShellIntent.SetBackgroundSession -> Unit
       is ShellIntent.OpenTile -> {
         sheetNav =
           SheetChrome(
@@ -109,6 +110,15 @@ class DefaultHeadsetControlShell(
         state.statusMessage.startsWith("Error") -> ConnectionPhase.Error
         else -> ConnectionPhase.Idle
       }
+    val nowPlaying =
+      NowPlayingProjector.project(
+        activeSourceMac = snap?.activeSourceMac,
+        pairedDevices = snap?.pairedDevices.orEmpty(),
+        localTitle = null,
+        localArtist = null,
+        bmapTitle = snap?.track?.title,
+        bmapArtist = snap?.track?.artist,
+      )
     val tiles =
       ShellTileId.defaultTiles().map { tile ->
         when (tile.id) {
@@ -136,9 +146,7 @@ class DefaultHeadsetControlShell(
           ShellTileId.Source ->
             tile.copy(
               badge =
-                snap?.pairedDevices
-                  ?.firstOrNull { it.mac.equals(snap.activeSourceMac, ignoreCase = true) }
-                  ?.name
+                nowPlaying?.displayLine()
                   ?: snap?.pairedDevices
                     ?.count { it.connected }
                     ?.takeIf { it > 0 }
@@ -182,6 +190,7 @@ class DefaultHeadsetControlShell(
           pairedDevices = snap?.pairedDevices.orEmpty(),
           activeSourceMac = snap?.activeSourceMac,
         ),
+      nowPlaying = nowPlaying,
       sheet = sheetNav,
       modal = modal,
       tiles = tiles,

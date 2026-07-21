@@ -1,3 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Open Headset Control</string>
+    <string name="notification_channel_name">Sesión de auriculares</string>
+    <string name="notification_channel_description">Mantiene el control BMAP activo y muestra ajustes rápidos</string>
+    <string name="notification_title_default">Auriculares</string>
+    <string name="notification_subtitle">%1$s · %2$s · %3$s</string>
+    <string name="notification_anc_on">ANC on</string>
+    <string name="notification_anc_off">ANC off</string>
+    <string name="notification_action_anc">ANC</string>
+    <string name="notification_action_anc_on">ANC on</string>
+    <string name="notification_action_anc_off">ANC off</string>
+    <string name="notification_action_mode">Modo</string>
+    <string name="notification_action_prev">Anterior</string>
+    <string name="notification_action_play_pause">Play/Pausa</string>
+    <string name="notification_action_next">Siguiente</string>
+    <string name="local_media_listener_label">Reproducción local (Open Headset Control)</string>
 </resources>

@@ -18,6 +18,13 @@ El objetivo de la primera versión es controlar localmente Bose QuietComfort Ult
 | Shortcut | Sí | Lectura/parsing | Parcial | Acciones dependen de capacidades informadas. |
 | Entrada en pairing | Sí | Sí (correlación) | No publicada como validada | Operación sensible; espera RESULT/ERROR terminal. |
 | Autoconexión y dispositivo recordado | Sí | No | Sí | Preferencias locales. |
+| Sesión BMAP en proceso + idempotencia | Sí | Sí | Sí | OnePlus 8 (Android 13): Home/Back + reabrir mantiene Connected sin reabrir SPP. |
+| FGS + card MediaStyle (ANC/modo) | Sí | No | Sí | Misma sesión: FGS `connectedDevice` + card QS OxygenOS; toggle ANC desde card → estado actualizado. MediaSession `STATE_NONE` + `isActive=false` para no secuestrar play/pause del SO. |
+| Companion presence Classic | Sí | No | No | API 31+; requiere vínculo Companion en Ajustes. |
+| Fuente activa en UI/card (“Desde: …”) | Sí | Sí (proyector JVM) | Sí | Usa `[5.1]` + nombre emparejado. Confirmado con fuente remota S25 Ultra (Mac solo aportaba el nombre de host). |
+| Transporte play/pause/skip `[5.3]` | Sí | Sí (bytes) | Sí (TX) | START `[5.3]` sin error TX; con S25 como fuente, validar oído pause/skip. |
+| Título/artista (este teléfono) | Sí | No | No | MediaSession vía Notification Listener opt-in. |
+| Título/artista (otro multipunto vía BMAP) | Sí (`START [5.6]`) | Sí (parser JVM) | Sí | OnePlus+S25: STATUS attr 0/1 → título/artista en UI (`Obsessed — …`). Layout Bose Music. |
 | UI Material 3 y sheets | Sí | Sí | Sí | Diseño adaptable con scroll. |
 | Tema sistema/claro/oscuro | Sí | Parcial | Sí | Incluye contraste de barras del sistema. |
 | Calibración | Stub | No | No | Visible como “Próximamente”. |
@@ -25,6 +32,8 @@ El objetivo de la primera versión es controlar localmente Bose QuietComfort Ult
 “Parcial” significa que existe evidencia para una parte del flujo, no para todas sus variantes. La tabla debe ser conservadora.
 
 > Nota experimental (`experiment/pr2-valuable-bits`): estado optimista, coalescing ~100 ms, confirmación local sin `snapshot()` completo tras mutaciones normales, correlación BMAP estricta, drain SPP y auto-refresh de fuentes — portado/ajustado desde PR #2 **sin** `RouteTo`. Pendiente de validación en hardware antes de merge a `main`.
+
+> Segundo plano: confirmado en OnePlus 8 + cascos bonded (sesión viva al reabrir UI; card QS con ANC). Pendiente: Companion presence al conectar ACL con proceso muerto, pantalla off prolongada y desaparición al desconectar cascos.
 
 ## Hecho hasta ahora
 

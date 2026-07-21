@@ -127,6 +127,88 @@ class BmapClientTest {
   }
 
   @Test
+  fun transport_control_sends_audio_management_start() {
+    val transport =
+      FakeByteTransport { request ->
+        val fb = request[0].toInt() and 0xFF
+        val fn = request[1].toInt() and 0xFF
+        BmapProtocol.packet(fb, fn, BmapProtocol.OP_RESULT)
+      }
+    val client = BmapClient(transport)
+    client.connect()
+
+    client.sendTransportControl(AudioControlValue.PAUSE)
+    client.sendTransportControl(AudioControlValue.TRACK_FORWARD)
+
+    assertEquals(2, transport.sent.size)
+    val pause = transport.sent[0]
+    assertEquals(WolverineAddrs.AUDIO_CONTROL.first.toByte(), pause[0])
+    assertEquals(WolverineAddrs.AUDIO_CONTROL.second.toByte(), pause[1])
+    assertEquals(BmapProtocol.OP_START.toByte(), pause[2])
+    assertEquals(1.toByte(), pause[3])
+    assertEquals(AudioControlValue.PAUSE.toByte(), pause[4])
+    assertEquals(AudioControlValue.TRACK_FORWARD.toByte(), transport.sent[1][4])
+  }
+
+  @Test
+  fun fetch_now_playing_parses_start_status_result_like_bose() {
+    val title = "RECORDS"
+    val artist = "Artist Name"
+    val transport =
+      FakeByteTransport { request ->
+        val fb = request[0].toInt() and 0xFF
+        val fn = request[1].toInt() and 0xFF
+        val op = request[2].toInt() and 0x0F
+        require(fb == 5 && fn == 6 && op == BmapProtocol.OP_START)
+        BmapProtocol.packet(5, 6, BmapProtocol.OP_PROCESSING) +
+          BmapProtocol.packet(
+            5,
+            6,
+            BmapProtocol.OP_STATUS,
+            byteArrayOf(NowPlayingAttribute.SONG_TITLE.toByte()) + title.toByteArray(),
+          ) +
+          BmapProtocol.packet(
+            5,
+            6,
+            BmapProtocol.OP_STATUS,
+            byteArrayOf(NowPlayingAttribute.ARTIST.toByte()) + artist.toByteArray(),
+          ) +
+          BmapProtocol.packet(5, 6, BmapProtocol.OP_RESULT)
+      }
+    val client = BmapClient(transport)
+    client.connect()
+
+    val track = client.fetchNowPlaying()
+    assertEquals("RECORDS", track?.title)
+    assertEquals("Artist Name", track?.artist)
+    assertEquals(6, track?.functionId)
+    assertEquals(listOf(true), transport.drainRequests)
+  }
+
+  @Test
+  fun parse_now_playing_exchange_clears_on_processing() {
+    val packets =
+      listOf(
+        BmapPacket(
+          5,
+          6,
+          BmapProtocol.OP_STATUS,
+          byteArrayOf(NowPlayingAttribute.SONG_TITLE.toByte()) + "Old".toByteArray(),
+        ),
+        BmapPacket(5, 6, BmapProtocol.OP_PROCESSING, ByteArray(0)),
+        BmapPacket(
+          5,
+          6,
+          BmapProtocol.OP_STATUS,
+          byteArrayOf(NowPlayingAttribute.SONG_TITLE.toByte()) + "New".toByteArray(),
+        ),
+        BmapPacket(5, 6, BmapProtocol.OP_RESULT, ByteArray(0)),
+      )
+    val track = BmapClient(FakeByteTransport()).parseNowPlayingExchange(packets)
+    assertEquals("New", track?.title)
+  }
+
+  @Test
   fun source_connection_commands_accept_processing_then_status() {
     val mac = "AA:BB:CC:DD:EE:FF"
     val transport =

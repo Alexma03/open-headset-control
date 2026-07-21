@@ -1,9 +1,10 @@
 package com.example.bosealexcontrol.headset
 
+import com.example.bosealexcontrol.bmap.AudioControlValue
+import com.example.bosealexcontrol.bmap.AudioSettings
 import com.example.bosealexcontrol.bmap.BmapClient
 import com.example.bosealexcontrol.bmap.ByteTransport
 import com.example.bosealexcontrol.bmap.DeviceSnapshot
-import com.example.bosealexcontrol.bmap.AudioSettings
 import com.example.bosealexcontrol.bmap.EqBands
 import com.example.bosealexcontrol.bmap.ModeNames
 import com.example.bosealexcontrol.bmap.ShortcutActions
@@ -84,9 +85,16 @@ class HeadsetSession(
       )
     }
 
-    if (triggerAutoConnect && settings.autoConnect && !autoConnectAttempted && preferred != null) {
-      autoConnectAttempted = true
-      connect(preferred)
+    if (
+      triggerAutoConnect &&
+        settings.autoConnect &&
+        preferred != null &&
+        !isLiveConnection(preferred)
+    ) {
+      if (!autoConnectAttempted) {
+        autoConnectAttempted = true
+        connect(preferred)
+      }
     }
   }
 
@@ -104,6 +112,11 @@ class HeadsetSession(
     val address = addressOverride ?: _state.value.selectedAddress
     if (address.isNullOrBlank()) {
       _state.update { it.copy(statusMessage = "Elige un dispositivo bonded") }
+      return
+    }
+    if (isLiveConnection(address)) {
+      // Sesión SPP ya viva: no reabrir el transporte; refresca estado si hace falta.
+      if (_state.value.snapshot == null) refreshStatus()
       return
     }
     scope.launch {
@@ -124,12 +137,13 @@ class HeadsetSession(
         client = bmap
         settings.lastAddress = address
         val snap = withContext(io) { bmap.snapshot() }
+        val track = withContext(io) { runCatching { bmap.fetchNowPlaying() }.getOrNull() }
         _state.update {
           it.copy(
             connecting = false,
             connected = true,
             busy = false,
-            snapshot = snap,
+            snapshot = snap.copy(track = track),
             statusMessage = "Conectado por BMAP/SPP",
           )
         }
@@ -158,6 +172,24 @@ class HeadsetSession(
   }
 
   fun refreshStatus() = withClient("Actualizando…") { it.snapshot() }
+
+  /** Sondeo anonimizado START `[5.6]` now playing (longitudes / operadores). */
+  fun probeNowPlayingSummary(): String? {
+    val bmap = client ?: return null
+    return runCatching { bmap.probeNowPlayingSummary() }.getOrNull()
+  }
+
+  /** Relee pista BMAP (`START [5.6]`) y actualiza el snapshot. */
+  fun refreshTrack() {
+    val bmap = client ?: return
+    scope.launch {
+      val track = withContext(io) { runCatching { bmap.fetchNowPlaying() }.getOrNull() }
+      _state.update { state ->
+        val snap = state.snapshot ?: return@update state
+        state.copy(snapshot = snap.copy(track = track))
+      }
+    }
+  }
 
   /** Refresco ligero de multipunto/fuentes sin marcar la UI como busy. */
   fun refreshSources() {
@@ -211,11 +243,19 @@ class HeadsetSession(
         is HeadsetCommand.ConnectPaired -> "Conectando dispositivo…"
         is HeadsetCommand.DisconnectPaired -> "Desconectando dispositivo…"
         HeadsetCommand.EnterPairing -> "Modo emparejar…"
+        is HeadsetCommand.Transport ->
+          when (command.action) {
+            TransportAction.Play -> "Play…"
+            TransportAction.Pause -> "Pause…"
+            TransportAction.Next -> "Siguiente…"
+            TransportAction.Previous -> "Anterior…"
+          }
       }
+    val isTransport = command is HeadsetCommand.Transport
     mutate(
       command = command,
       status = status,
-      refreshAfter = command != HeadsetCommand.EnterPairing,
+      refreshAfter = command != HeadsetCommand.EnterPairing && !isTransport,
       refreshSourcesStrictly = isSourceMutation,
       reconnectOnFailure = isSourceMutation,
       settleBeforeRefreshMs = settleBeforeRefreshMs,
@@ -283,8 +323,13 @@ class HeadsetSession(
           if (key != null && optimisticCommands[key] == command) optimisticCommands.remove(key)
         }
         if (reconnectOnFailure) {
+          disconnectInternal()
           _state.update {
-            it.copy(busy = false, statusMessage = "Transporte interrumpido; reconectando…")
+            it.copy(
+              connected = false,
+              busy = false,
+              statusMessage = "Transporte interrumpido; reconectando…",
+            )
           }
           kotlinx.coroutines.delay(RECONNECT_AFTER_MUTATION_MS)
           connect()
@@ -310,6 +355,15 @@ class HeadsetSession(
       is HeadsetCommand.ConnectPaired -> client.connectPairedDevice(command.mac)
       is HeadsetCommand.DisconnectPaired -> client.disconnectPairedDevice(command.mac)
       HeadsetCommand.EnterPairing -> client.enterPairing()
+      is HeadsetCommand.Transport ->
+        client.sendTransportControl(
+          when (command.action) {
+            TransportAction.Play -> AudioControlValue.PLAY
+            TransportAction.Pause -> AudioControlValue.PAUSE
+            TransportAction.Next -> AudioControlValue.TRACK_FORWARD
+            TransportAction.Previous -> AudioControlValue.TRACK_BACK
+          },
+        )
     }
   }
 
@@ -340,7 +394,8 @@ class HeadsetSession(
       is HeadsetCommand.SetShortcut -> "shortcut"
       is HeadsetCommand.ConnectPaired,
       is HeadsetCommand.DisconnectPaired -> "source-connection"
-      HeadsetCommand.EnterPairing -> null
+      HeadsetCommand.EnterPairing,
+      is HeadsetCommand.Transport -> null
     }
 
   private fun DeviceSnapshot.applyOptimistically(command: HeadsetCommand): DeviceSnapshot =
@@ -385,7 +440,8 @@ class HeadsetSession(
               if (it.mac.equals(command.mac, true)) it.copy(connected = false) else it
             },
         )
-      HeadsetCommand.EnterPairing -> this
+      HeadsetCommand.EnterPairing,
+      is HeadsetCommand.Transport -> this
     }
 
   private fun readSourcesStrictly(bmap: BmapClient): DeviceSnapshot {
@@ -422,6 +478,15 @@ class HeadsetSession(
         disconnectInternal()
       }
     }
+  }
+
+  private fun isLiveConnection(address: String): Boolean {
+    val current = _state.value
+    return current.connected &&
+      !current.connecting &&
+      client != null &&
+      transport?.isConnected == true &&
+      current.selectedAddress.equals(address, ignoreCase = true)
   }
 
   private fun disconnectInternal() {

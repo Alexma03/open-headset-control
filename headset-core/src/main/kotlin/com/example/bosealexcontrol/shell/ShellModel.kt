@@ -13,6 +13,7 @@ data class ShellModel(
   val product: ProductChrome = ProductChrome(),
   val quick: QuickControlsChrome = QuickControlsChrome(),
   val full: FullControlsChrome = FullControlsChrome(),
+  val nowPlaying: NowPlayingChrome? = null,
   val sheet: SheetChrome = SheetChrome(),
   val modal: ModalChrome? = null,
   val tiles: List<ShellTile> = ShellTileId.defaultTiles(),
@@ -26,6 +27,14 @@ data class ConnectionChrome(
   val bonded: List<BondedDevice> = emptyList(),
   val selectedAddress: String? = null,
   val autoConnect: Boolean = true,
+  /** Mantener BMAP en FGS con card de controles en segundo plano. */
+  val backgroundSession: Boolean = true,
+  /** Asociación Companion lista para presence (API 31+). */
+  val companionReady: Boolean = false,
+  /** Notification Listener concedido para leer MediaSession local. */
+  val localMediaAccess: Boolean = false,
+  /** Último estado de transporte asumido (play/pause vía `[5.3]`). */
+  val transportPlaying: Boolean = true,
 )
 
 enum class ConnectionPhase {
@@ -158,6 +167,8 @@ sealed class ShellIntent {
   data class SelectDevice(val address: String) : ShellIntent()
 
   data class SetAutoConnect(val enabled: Boolean) : ShellIntent()
+
+  data class SetBackgroundSession(val enabled: Boolean) : ShellIntent()
 }
 
 fun ShellTileId.toDestination(): SheetDestination =

@@ -45,12 +45,17 @@ No depende de Android. Contiene:
 
 Contiene los adapters Android y la presentación:
 
+- `HeadsetApplication` / `HeadsetRuntime`: poseen la sesión a nivel de proceso.
 - `AndroidDeviceDirectory` y `BoseDeviceFinder`: Bluetooth del sistema.
 - `SppTransport`: socket RFCOMM, timeouts y fallback de conexión.
+- `HeadsetConnectionService`: FGS `connectedDevice` + card MediaStyle de controles.
+- `HeadsetCompanionService` / `CompanionPresence`: presence Classic (API 31+).
+- `LocalNowPlayingSource` / `HeadsetNotificationListener`: MediaSession local opt-in.
 - `DefaultHeadsetControlShell`: proyecta `HeadsetState` a `ShellModel`.
-- `HeadsetViewModel`: posee la vida de la sesión y del shell.
+- `HeadsetRuntime`: fusiona fuente BMAP + pista local en `NowPlayingChrome`.
+- `HeadsetViewModel`: observa el runtime; no cierra el socket al destruir la UI.
 - `MainScreen`: render declarativo Material 3.
-- `DevicePreferences`: selección de tema y otras preferencias locales.
+- `DevicePreferences`: tema, autoconexión y segundo plano.
 
 ## Interfaces e invariantes
 
@@ -65,10 +70,12 @@ Solo devuelve dispositivos bonded. La app no hace discovery BLE y no solicita `B
 ### `HeadsetSession`
 
 - Nunca publica `connected = true` antes de conectar y obtener un snapshot inicial.
+- `connect()` es idempotente si ya hay transporte vivo a la misma dirección.
 - Una mutación correcta vuelve a leer el snapshot en vez de asumir el nuevo valor.
 - Cualquier fallo de conexión limpia cliente y transporte.
 - El último dispositivo elegido y la preferencia de autoconexión se guardan mediante `SessionSettings`.
 - Las operaciones sin cliente activo no envían comandos.
+- La vida del proceso la posee `HeadsetRuntime`, no el ViewModel.
 
 ### `HeadsetControlShell`
 

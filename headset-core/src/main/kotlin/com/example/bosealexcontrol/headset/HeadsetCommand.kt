@@ -29,4 +29,14 @@ sealed class HeadsetCommand {
   data class DisconnectPaired(val mac: String) : HeadsetCommand()
 
   data object EnterPairing : HeadsetCommand()
+
+  /** Controles de transporte AVRCP vía AudioManagement `[5.3]` (fuente activa multipunto). */
+  data class Transport(val action: TransportAction) : HeadsetCommand()
+}
+
+enum class TransportAction {
+  Play,
+  Pause,
+  Next,
+  Previous,
 }

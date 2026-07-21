@@ -1,10 +1,16 @@
 package com.example.bosealexcontrol.ui.main
 
 import android.Manifest
+import android.app.Activity
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,6 +37,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.outlined.BatteryFull
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.BrightnessAuto
@@ -48,6 +58,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SpatialAudio
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Tune
+import com.example.bosealexcontrol.headset.TransportAction
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -112,9 +123,19 @@ fun MainScreen(
 ) {
   val model by viewModel.model.collectAsStateWithLifecycle()
   val context = LocalContext.current
+  val activity = context as? Activity
   val permissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       if (granted) viewModel.dispatch(ShellIntent.RefreshBonded(triggerAutoConnect = true))
+    }
+  val notificationPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { /* optional */ }
+  val companionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+      if (result.resultCode == Activity.RESULT_OK) {
+        viewModel.onCompanionAssociationResult(result.data)
+        Toast.makeText(context, "Segundo plano vinculado", Toast.LENGTH_SHORT).show()
+      }
     }
 
   LaunchedEffect(Unit) {
@@ -127,6 +148,17 @@ fun MainScreen(
     } else {
       permissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
     }
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+          PackageManager.PERMISSION_GRANTED
+    ) {
+      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+  }
+
+  LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+    viewModel.refreshLocalMediaAccess()
   }
 
   HeadsetShellScaffold(
@@ -135,6 +167,23 @@ fun MainScreen(
     modifier = modifier,
     themeMode = themeMode,
     onThemeModeChange = onThemeModeChange,
+    companionSupported = viewModel.companionSupported(),
+    onAssociateCompanion = {
+      val host = activity ?: return@HeadsetShellScaffold
+      viewModel.requestCompanionAssociation(
+        activity = host,
+        onChooser = { sender: IntentSender ->
+          companionLauncher.launch(IntentSenderRequest.Builder(sender).build())
+        },
+        onFailure = { error ->
+          Toast.makeText(context, error?.toString() ?: "No se pudo vincular", Toast.LENGTH_SHORT)
+            .show()
+        },
+      )
+    },
+    onRequestLocalMediaAccess = {
+      context.startActivity(viewModel.localMediaAccessSettingsIntent())
+    },
   )
 }
 
@@ -146,6 +195,9 @@ fun HeadsetShellScaffold(
   modifier: Modifier = Modifier,
   themeMode: AppThemeMode = AppThemeMode.System,
   onThemeModeChange: (AppThemeMode) -> Unit = {},
+  companionSupported: Boolean = false,
+  onAssociateCompanion: () -> Unit = {},
+  onRequestLocalMediaAccess: () -> Unit = {},
 ) {
   var showSettings by rememberSaveable { mutableStateOf(false) }
 
@@ -211,6 +263,9 @@ fun HeadsetShellScaffold(
         themeMode = themeMode,
         onThemeModeChange = onThemeModeChange,
         onIntent = onIntent,
+        companionSupported = companionSupported,
+        onAssociateCompanion = onAssociateCompanion,
+        onRequestLocalMediaAccess = onRequestLocalMediaAccess,
       )
     }
   }
@@ -244,6 +299,7 @@ private fun HomeContent(
     verticalArrangement = Arrangement.spacedBy(18.dp),
   ) {
     item { ProductHero(model) }
+    item { NowPlayingBanner(model, onIntent) }
     item { ConnectionBanner(model, onIntent) }
     item { VolumeStrip(model, onIntent) }
     item {
@@ -293,6 +349,79 @@ private fun ProductHero(model: ShellModel) {
         label = connectionLabel(model.connection.phase),
         emphasized = model.connection.phase == ConnectionPhase.Connected,
       )
+    }
+  }
+}
+
+@Composable
+private fun NowPlayingBanner(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
+  if (model.connection.phase != ConnectionPhase.Connected) return
+  val line = model.nowPlaying?.displayLine()
+  val canTransport = !model.busy
+  Surface(
+    shape = RoundedCornerShape(18.dp),
+    color = MaterialTheme.colorScheme.surfaceVariant,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Icon(Icons.Outlined.MusicNote, contentDescription = null)
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            "Reproduciendo",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Text(
+            line ?: "Fuente multipunto (sin metadatos de pista)",
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        IconButton(
+          onClick = {
+            onIntent(ShellIntent.Apply(HeadsetCommand.Transport(TransportAction.Previous)))
+          },
+          enabled = canTransport,
+        ) {
+          Icon(Icons.Filled.SkipPrevious, contentDescription = "Anterior")
+        }
+        IconButton(
+          onClick = {
+            val action =
+              if (model.connection.transportPlaying) TransportAction.Pause
+              else TransportAction.Play
+            onIntent(ShellIntent.Apply(HeadsetCommand.Transport(action)))
+          },
+          enabled = canTransport,
+        ) {
+          Icon(
+            if (model.connection.transportPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+            contentDescription = if (model.connection.transportPlaying) "Pausa" else "Play",
+          )
+        }
+        IconButton(
+          onClick = {
+            onIntent(ShellIntent.Apply(HeadsetCommand.Transport(TransportAction.Next)))
+          },
+          enabled = canTransport,
+        ) {
+          Icon(Icons.Filled.SkipNext, contentDescription = "Siguiente")
+        }
+      }
     }
   }
 }
@@ -663,6 +792,7 @@ private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
     title = "Fuente y multipunto",
     description = "Activa o desactiva fuentes enlazadas. La fuente activa es solo informativa.",
   )
+  NowPlayingBanner(model, onIntent)
   SettingSwitchRow(
     title = "Multipunto",
     subtitle = "Permite mantener dos fuentes conectadas",
@@ -826,6 +956,9 @@ private fun SettingsSheet(
   themeMode: AppThemeMode,
   onThemeModeChange: (AppThemeMode) -> Unit,
   onIntent: (ShellIntent) -> Unit,
+  companionSupported: Boolean = false,
+  onAssociateCompanion: () -> Unit = {},
+  onRequestLocalMediaAccess: () -> Unit = {},
 ) {
   Column(
     modifier =
@@ -876,6 +1009,58 @@ private fun SettingsSheet(
       checked = model.connection.autoConnect,
       onCheckedChange = { onIntent(ShellIntent.SetAutoConnect(it)) },
     )
+
+    SettingSwitchRow(
+      title = "Segundo plano",
+      subtitle =
+        "Mantiene BMAP activo con card de controles (ANC/modo) hasta desconectar los cascos",
+      checked = model.connection.backgroundSession,
+      onCheckedChange = { onIntent(ShellIntent.SetBackgroundSession(it)) },
+    )
+
+    if (companionSupported && model.connection.backgroundSession) {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+          if (model.connection.companionReady) {
+            "Vinculación Companion lista: se conectará al detectar los cascos."
+          } else {
+            "Vincula el dispositivo Companion para conectar en segundo plano al emparejar/conectar los cascos (Android 12+)."
+          },
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        TextButton(
+          onClick = onAssociateCompanion,
+          enabled = !model.connection.selectedAddress.isNullOrBlank(),
+        ) {
+          Text(if (model.connection.companionReady) "Volver a vincular" else "Vincular Companion")
+        }
+      }
+    }
+
+    HorizontalDivider()
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Text("Reproducción local", style = MaterialTheme.typography.titleMedium)
+      Text(
+        if (model.connection.localMediaAccess) {
+          "Acceso concedido: si este teléfono es la fuente, se muestra título y artista en la app y en la card."
+        } else {
+          "Para ver título/artista cuando este teléfono reproduce, concede acceso al lector de notificaciones. El otro dispositivo multipunto solo muestra el nombre de la fuente (BMAP)."
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      TextButton(onClick = onRequestLocalMediaAccess) {
+        Text(
+          if (model.connection.localMediaAccess) {
+            "Gestionar acceso"
+          } else {
+            "Permitir reproducción local"
+          },
+        )
+      }
+    }
 
     HorizontalDivider()
 

@@ -54,6 +54,37 @@ DeviceManagement mutaciones expuestas:
 
 `[5.1]` Source es GET de solo lectura (MAC activa). Routing `[4.12]` existe en el protocolo Bose pero en QC Ultra 2nd Gen no cambia el audio A2DP audible entre dos fuentes ya conectadas; la app no lo expone.
 
+### Controles de transporte `[5.3]`
+
+`AudioManagement.Control` START con 1 byte (`AudioControlValue`, RE bosectl / APK Bose):
+
+| Valor | Acción |
+| --- | --- |
+| `0x01` | PLAY |
+| `0x02` | PAUSE |
+| `0x03` | TRACK_FORWARD |
+| `0x04` | TRACK_BACK |
+
+Los cascos reenvían el comando por AVRCP a la fuente activa multipunto. Si START devuelve error 5 (auth), la app reintenta con SETGET.
+
+### Now playing / metadatos de pista
+
+`AudioManagementNowPlaying` = Function ID **6** (`[5.6]`), confirmado en Bose Music (`BmapFunction.AudioManagementNowPlaying`).
+
+Petición: **START** vacío (no GET). Respuesta:
+
+1. `PROCESSING` — reinicia acumulador de atributos
+2. N× `STATUS` — payload `[attr:u8][metadata UTF-8…]` (`NowPlayingAttribute`: 0 título, 1 artista, 2 álbum, …)
+3. `RESULT` — cierra el intercambio
+
+La app envía START con `drain` y proyecta título/artista al chrome de now playing.
+
+Evidencia HW (QC Ultra 2nd Gen, 2026-07-21):
+
+- Fuente Mac: a menudo solo `Desde: MacBook…` (el Mac no aporta metadatos AVRCP útiles).
+- Fuente S25 Ultra: `START [5.6]` → PROCESSING + STATUS (attrs 0 título, 1 artista, …) + RESULT; UI muestra `título — artista`.
+- Prioridad de proyección: pista BMAP > MediaSession local > nombre de fuente.
+
 Los payloads se validan o limitan antes de serializar: CNC `0..10`, espacial `0..2`, EQ `-10..10` y volumen según el máximo informado.
 
 ## Lectura tolerante y escritura conservadora

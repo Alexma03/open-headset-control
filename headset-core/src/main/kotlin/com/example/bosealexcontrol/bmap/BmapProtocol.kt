@@ -86,10 +86,49 @@ object WolverineAddrs {
   val DEVICE_INFO = 4 to 5
   val PAIRING = 4 to 8
   val SOURCE = 5 to 1
+  /** Transport AVRCP relay: play/pause/skip (`AudioControlValue`). */
+  val AUDIO_CONTROL = 5 to 3
+  /**
+   * Now playing: `AudioManagementNowPlaying` (APK Bose Music).
+   * Request = START vacío; respuesta = PROCESSING + N×STATUS(`[attr][utf8…]`) + RESULT.
+   */
+  val NOW_PLAYING = 5 to 6
   val VOLUME = 5 to 5
   val CURRENT_MODE = 31 to 3
   val AUDIO_SETTINGS = 31 to 10
 }
+
+/**
+ * Primer byte del payload STATUS de `[5.6]` (`NowPlayingAttribute` en Bose Music).
+ * Valores 0/1/2 usan UTF-8; 3/4/6 usan ASCII en el APK.
+ */
+object NowPlayingAttribute {
+  const val SONG_TITLE: Int = 0
+  const val ARTIST: Int = 1
+  const val ALBUM: Int = 2
+  const val TRACK_NUMBER: Int = 3
+  const val TOTAL_TRACKS: Int = 4
+  const val GENRE: Int = 5
+  const val PLAYING_TIME: Int = 6
+  const val CONTAINER_NAME: Int = 7
+}
+
+/** Valores START de `[5.3]` (`AudioControlValue.java` vía bosectl NOTES). */
+object AudioControlValue {
+  const val STOP: Int = 0x00
+  const val PLAY: Int = 0x01
+  const val PAUSE: Int = 0x02
+  const val TRACK_FORWARD: Int = 0x03
+  const val TRACK_BACK: Int = 0x04
+}
+
+/** Pista leída por BMAP si el firmware expone metadatos (puede ser null). */
+data class BmapTrackInfo(
+  val title: String?,
+  val artist: String?,
+  /** Function ID de AudioManagement que devolvió el payload, o null. */
+  val functionId: Int? = null,
+)
 
 data class AudioSettings(
   val cncLevel: Int,
@@ -179,6 +218,8 @@ data class DeviceSnapshot(
   val shortcut: ButtonMapping? = null,
   val pairedDevices: List<PairedBtDevice> = emptyList(),
   val activeSourceMac: String? = null,
+  /** Metadatos de pista vía BMAP si el sondeo encuentra texto; null si no hay Function ID útil. */
+  val track: BmapTrackInfo? = null,
 )
 
 object ModeNames {

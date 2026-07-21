@@ -181,6 +181,75 @@ class HeadsetSessionTest {
     )
   }
 
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun connect_to_same_address_reuses_live_transport() = runTest {
+    var openCount = 0
+    val transport = FakeByteTransport()
+    val directory =
+      object : DeviceDirectory {
+        override fun isBluetoothEnabled() = true
+
+        override fun bondedDevices() = listOf(BondedDevice("Bose", "10:20:30:40:50:60"))
+
+        override fun openTransport(address: String): ByteTransport {
+          openCount += 1
+          return transport
+        }
+      }
+    val session =
+      HeadsetSession(
+        directory = directory,
+        settings = testSettings(),
+        scope = this,
+        io = StandardTestDispatcher(testScheduler),
+      )
+
+    session.connect("10:20:30:40:50:60")
+    advanceUntilIdle()
+    assertTrue(session.state.value.connected)
+    assertEquals(1, openCount)
+
+    session.connect("10:20:30:40:50:60")
+    advanceUntilIdle()
+    assertTrue(session.state.value.connected)
+    assertEquals(1, openCount)
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun refresh_bonded_with_auto_connect_skips_when_already_live() = runTest {
+    var openCount = 0
+    val transport = FakeByteTransport()
+    val settings = testSettings().also { it.autoConnect = true; it.lastAddress = "10:20:30:40:50:60" }
+    val directory =
+      object : DeviceDirectory {
+        override fun isBluetoothEnabled() = true
+
+        override fun bondedDevices() = listOf(BondedDevice("Bose", "10:20:30:40:50:60"))
+
+        override fun openTransport(address: String): ByteTransport {
+          openCount += 1
+          return transport
+        }
+      }
+    val session =
+      HeadsetSession(
+        directory = directory,
+        settings = settings,
+        scope = this,
+        io = StandardTestDispatcher(testScheduler),
+      )
+
+    session.connect("10:20:30:40:50:60")
+    advanceUntilIdle()
+    assertEquals(1, openCount)
+
+    session.refreshBonded(triggerAutoConnect = true)
+    advanceUntilIdle()
+    assertEquals(1, openCount)
+  }
+
   private fun testDirectory(open: () -> ByteTransport): DeviceDirectory =
     object : DeviceDirectory {
       override fun isBluetoothEnabled() = true

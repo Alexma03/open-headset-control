@@ -29,10 +29,18 @@ class DevicePreferences(context: Context) {
       prefs.edit { putString(KEY_THEME, value.name) }
     }
 
+  /** FGS + card de controles + presence Companion cuando hay sesión BMAP. */
+  var backgroundSession: Boolean
+    get() = prefs.getBoolean(KEY_BACKGROUND, true)
+    set(value) {
+      prefs.edit { putBoolean(KEY_BACKGROUND, value) }
+    }
+
   companion object {
     private const val PREFS = "bose_alex_control"
     private const val KEY_ADDRESS = "last_address"
     private const val KEY_AUTO = "auto_connect"
     private const val KEY_THEME = "theme_mode"
+    private const val KEY_BACKGROUND = "background_session"
   }
 }

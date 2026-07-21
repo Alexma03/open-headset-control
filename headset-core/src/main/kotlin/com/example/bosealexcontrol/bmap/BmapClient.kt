@@ -137,6 +137,117 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     return formatMac(payload.copyOfRange(3, 9))
   }
 
+  /**
+   * Envía un control de transporte a la fuente activa (los cascos lo reenvían por AVRCP).
+   * Payload: un byte `AudioControlValue` con operador START.
+   */
+  fun sendTransportControl(value: Int) {
+    val (fb, fn) = WolverineAddrs.AUDIO_CONTROL
+    val payload = byteArrayOf((value and 0xFF).toByte())
+    val resp = request(fb, fn, BmapProtocol.OP_START, payload)
+    if (resp.isError) {
+      val code = resp.payload.firstOrNull()?.toInt()?.and(0xFF)
+      // Algunos firmwares aceptan SETGET donde START está gated.
+      if (code == 5) {
+        val resp2 = request(fb, fn, BmapProtocol.OP_SETGET, payload)
+        if (!resp2.isError) return
+      }
+      throw IOException("AudioControl [$value] error=$code")
+    }
+  }
+
+  /**
+   * Now playing vía el mismo camino que Bose Music: START `[5.6]`, acumula STATUS
+   * (`attr` + UTF-8) hasta RESULT. Null si no hay título/artista o el firmware falla.
+   */
+  fun probeNowPlaying(): BmapTrackInfo? = fetchNowPlaying()
+
+  /**
+   * Solicita metadatos de pista (`AudioManagementNowPlaying`).
+   * Bose: `sendCommandForResponse(StartPacket, Result.class)` mientras el handler
+   * acumula STATUS por atributo.
+   */
+  fun fetchNowPlaying(): BmapTrackInfo? {
+    val (fb, fn) = WolverineAddrs.NOW_PLAYING
+    val raw =
+      transport.sendRecv(
+        BmapProtocol.packet(fb, fn, BmapProtocol.OP_START),
+        drain = true,
+      )
+    return parseNowPlayingExchange(BmapProtocol.parseAll(raw).filter { it.fblock == fb && it.func == fn })
+  }
+
+  /** Resumen anonimizado del intercambio START `[5.6]` (sin texto de pista). */
+  fun probeNowPlayingSummary(): String {
+    val (fb, fn) = WolverineAddrs.NOW_PLAYING
+    val raw =
+      runCatching {
+          transport.sendRecv(
+            BmapProtocol.packet(fb, fn, BmapProtocol.OP_START),
+            drain = true,
+          )
+        }
+        .getOrNull()
+        ?: return "[$fb.$fn] START timeout/empty"
+    val packets = BmapProtocol.parseAll(raw).filter { it.fblock == fb && it.func == fn }
+    if (packets.isEmpty()) return "[$fb.$fn] START no matching frames"
+    val ops =
+      packets.joinToString(",") { p ->
+        when (p.operator) {
+          BmapProtocol.OP_PROCESSING -> "PROC"
+          BmapProtocol.OP_STATUS -> "STATUS(len=${p.payload.size},attr=${p.payload.firstOrNull()?.toInt()?.and(0xFF)})"
+          BmapProtocol.OP_RESULT -> "RESULT"
+          BmapProtocol.OP_ERROR ->
+            "ERROR(code=${p.payload.firstOrNull()?.toInt()?.and(0xFF)})"
+          else -> "op=${p.operator}"
+        }
+      }
+    val track = parseNowPlayingExchange(packets)
+    val titleLen = track?.title?.length ?: 0
+    val artistLen = track?.artist?.length ?: 0
+    return "[$fb.$fn] frames=${packets.size} $ops titleChars=$titleLen artistChars=$artistLen"
+  }
+
+  internal fun parseNowPlayingExchange(packets: List<BmapPacket>): BmapTrackInfo? {
+    val fields = LinkedHashMap<Int, String>()
+    var sawError = false
+    for (packet in packets) {
+      when (packet.operator) {
+        BmapProtocol.OP_PROCESSING -> fields.clear()
+        BmapProtocol.OP_STATUS -> {
+          val parsed = parseNowPlayingStatusPayload(packet.payload) ?: continue
+          fields[parsed.first] = parsed.second
+        }
+        BmapProtocol.OP_ERROR -> {
+          sawError = true
+          break
+        }
+      }
+    }
+    if (sawError) return null
+    val title = fields[NowPlayingAttribute.SONG_TITLE]?.takeIf { it.isNotBlank() }
+    val artist = fields[NowPlayingAttribute.ARTIST]?.takeIf { it.isNotBlank() }
+    if (title == null && artist == null) return null
+    return BmapTrackInfo(
+      title = title,
+      artist = artist,
+      functionId = WolverineAddrs.NOW_PLAYING.second,
+    )
+  }
+
+  /** Payload STATUS: `[attr:u8][metadata UTF-8…]` (APK `AudioManagementNowPlayingStatusResponse`). */
+  private fun parseNowPlayingStatusPayload(payload: ByteArray): Pair<Int, String>? {
+    if (payload.isEmpty()) return null
+    val attr = payload[0].toInt() and 0xFF
+    if (payload.size == 1) return attr to ""
+    val text =
+      payload
+        .copyOfRange(1, payload.size)
+        .toString(Charsets.UTF_8)
+        .trim { it <= ' ' || it == '\u0000' }
+    return attr to text
+  }
+
   fun setMode(index: Int, announce: Boolean = false) {
     val (fb, fn) = WolverineAddrs.CURRENT_MODE
     val resp =
@@ -268,6 +379,7 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
       shortcut = shortcut,
       pairedDevices = paired,
       activeSourceMac = sourceMac,
+      track = null,
     )
   }
 
