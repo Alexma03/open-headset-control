@@ -23,11 +23,7 @@ class CompanionPresence(context: Context) {
   private val appContext = context.applicationContext
   private val prefs = DevicePreferences(appContext)
   private val manager: CompanionDeviceManager? =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      appContext.getSystemService(CompanionDeviceManager::class.java)
-    } else {
-      null
-    }
+    appContext.getSystemService(CompanionDeviceManager::class.java)
 
   fun isSupported(): Boolean =
     Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && manager != null
@@ -43,11 +39,9 @@ class CompanionPresence(context: Context) {
     val cdm = manager ?: return emptyList()
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       cdm.myAssociations.mapNotNull { it.deviceMacAddress?.toString() }
-    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    } else {
       @Suppress("DEPRECATION")
       cdm.associations
-    } else {
-      emptyList()
     }
   }
 
@@ -55,7 +49,6 @@ class CompanionPresence(context: Context) {
    * Lanza el chooser del sistema para asociar [address] (bonded Classic).
    * El [Activity] debe usar StartIntentSenderForResult y luego [onAssociationResult].
    */
-  @RequiresApi(Build.VERSION_CODES.O)
   fun requestAssociation(
     activity: Activity,
     address: String,

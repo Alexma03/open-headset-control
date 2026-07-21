@@ -19,8 +19,11 @@ Un nivel no implica el siguiente. Actualiza `STATUS.md` cuando obtengas nueva ev
 Cubren actualmente:
 
 - Framing y parsing básico BMAP.
+- Buffering incremental, correlación y terminalidad de intercambios BMAP.
 - Round-trip de `AudioSettings`.
 - Proyección de un snapshot completo mediante `FakeByteTransport`.
+- Mutaciones optimistas con confirmación, reconciliación y rollback.
+- Traducción y proyección de `DefaultHeadsetControlShell`.
 
 Al añadir una operación BMAP, prueba respuestas válidas, truncadas, de error y valores límite. Los fixtures deben usar nombres y direcciones sintéticos.
 
@@ -54,7 +57,10 @@ Para cambios de presentación verifica al menos:
 
 ## Prueba con hardware
 
-Ejecuta primero operaciones de solo lectura. Para mutaciones, cambia una sola propiedad, espera la relectura del snapshot y confirma el efecto tanto en UI como de forma perceptible o desde otra lectura fiable.
+Ejecuta primero operaciones de solo lectura. Para mutaciones, cambia una sola propiedad, comprueba
+que la UI responde de inmediato, espera la confirmación dirigida y verifica que el valor final coincide
+tanto en UI como de forma perceptible o desde otra lectura fiable. Prueba también un fallo para
+confirmar rollback y error visible.
 
 No automatices rutinariamente pairing, routing o cambios de multipoint: pueden interrumpir audio o conexiones activas. Registra únicamente modelo, versiones y resultado; anonimiza cualquier identificador antes de incorporarlo al repositorio.
 

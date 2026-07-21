@@ -31,6 +31,8 @@ class BmapClientTest {
             WolverineAddrs.DEVICE_INFO ->
               sourceMac + byteArrayOf(0x05, 0, 0, 0) + "Galaxy Book".toByteArray()
             WolverineAddrs.SOURCE -> byteArrayOf(0, 0, 1) + sourceMac
+            WolverineAddrs.AUDIO_STATUS ->
+              byteArrayOf(AudioStatusValue.PLAY.toByte(), 0x00, 0x71)
             else -> ByteArray(0)
           }
         BmapProtocol.packet(address.first, address.second, BmapProtocol.OP_STATUS, payload)
@@ -45,6 +47,7 @@ class BmapClientTest {
     assertEquals(90, snapshot.batteryPercent)
     assertEquals("Home", snapshot.modeName)
     assertEquals(5, snapshot.cncLevel)
+    assertEquals(false, snapshot.autoCnc)
     assertEquals(true, snapshot.ancOn)
     assertEquals(true, snapshot.windBlock)
     assertEquals(EqBands(3, -2, 1), snapshot.eq)
@@ -52,8 +55,75 @@ class BmapClientTest {
     assertEquals(true, snapshot.multipoint)
     assertEquals(17, snapshot.shortcut?.action)
     assertEquals("10:20:30:40:50:60", snapshot.activeSourceMac)
-    assertEquals(1, snapshot.pairedDevices.size)
-    assertTrue(snapshot.pairedDevices.single().connected)
+    assertEquals(1, snapshot.pairedDevices?.size)
+    assertTrue(snapshot.pairedDevices?.single()?.connected == true)
+    assertEquals(true, snapshot.transportPlaying)
+  }
+
+  @Test
+  fun fetch_audio_status_parses_play_and_pause() {
+    val transport =
+      FakeByteTransport { request ->
+        val fn = request[1].toInt() and 0xFF
+        require(request[0].toInt() and 0xFF == 5 && fn == 4)
+        BmapProtocol.packet(
+          5,
+          4,
+          BmapProtocol.OP_STATUS,
+          byteArrayOf(AudioStatusValue.PAUSE.toByte(), 0x01, 0x02),
+        )
+      }
+    val client = BmapClient(transport)
+    client.connect()
+    val status = client.fetchAudioStatus()
+    assertEquals(AudioStatusValue.PAUSE, status?.status)
+    assertEquals(0x0102, status?.trackPosition)
+    assertEquals(false, status?.isPlaying)
+  }
+
+  @Test
+  fun fetch_audio_status_preserves_empty_as_unknown() {
+    val transport = FakeByteTransport()
+    val client = BmapClient(transport)
+    client.connect()
+
+    assertEquals(null, client.fetchAudioStatus())
+  }
+
+  @Test
+  fun fetch_audio_status_rejects_a_truncated_payload() {
+    val transport =
+      FakeByteTransport { request ->
+        BmapProtocol.packet(
+          request[0].toInt() and 0xFF,
+          request[1].toInt() and 0xFF,
+          BmapProtocol.OP_STATUS,
+          byteArrayOf(AudioStatusValue.PLAY.toByte()),
+        )
+      }
+    val client = BmapClient(transport)
+    client.connect()
+
+    val error = runCatching { client.fetchAudioStatus() }.exceptionOrNull()
+
+    assertTrue(error?.message.orEmpty().contains("truncado"))
+  }
+
+  @Test
+  fun fetch_audio_status_preserves_an_unknown_status() {
+    val transport =
+      FakeByteTransport { request ->
+        BmapProtocol.packet(
+          request[0].toInt() and 0xFF,
+          request[1].toInt() and 0xFF,
+          BmapProtocol.OP_STATUS,
+          byteArrayOf(0x7F, 0, 0),
+        )
+      }
+    val client = BmapClient(transport)
+    client.connect()
+
+    assertEquals(null, client.fetchAudioStatus()?.isPlaying)
   }
 
   @Test
@@ -82,7 +152,6 @@ class BmapClientTest {
     assertEquals(BmapProtocol.OP_START.toByte(), disconnect[2])
     assertEquals(6.toByte(), disconnect[3])
     assertTrue(disconnect.copyOfRange(4, 10).contentEquals(macBytes))
-    assertEquals(listOf(true, true), transport.drainRequests)
   }
 
   @Test
@@ -102,7 +171,6 @@ class BmapClientTest {
         ?: error("Expected pairing to fail")
 
     assertTrue(error.message!!.contains("Pairing"))
-    assertTrue(transport.drainRequests.single())
   }
 
   @Test
@@ -124,6 +192,23 @@ class BmapClientTest {
         ?: error("Expected unrelated notification to be rejected")
 
     assertTrue(error.message!!.contains("no correlacionada"))
+  }
+
+  @Test
+  fun mutation_does_not_hide_an_error_followed_by_status() {
+    val transport =
+      FakeByteTransport { request ->
+        val fb = request[0].toInt() and 0xFF
+        val fn = request[1].toInt() and 0xFF
+        BmapProtocol.packet(fb, fn, BmapProtocol.OP_ERROR, byteArrayOf(1)) +
+          BmapProtocol.packet(fb, fn, BmapProtocol.OP_STATUS)
+      }
+    val client = BmapClient(transport)
+    client.connect()
+
+    val error = runCatching { client.setMultipoint(true) }.exceptionOrNull()
+
+    assertTrue(error?.message.orEmpty().contains("Multipoint"))
   }
 
   @Test
@@ -182,7 +267,6 @@ class BmapClientTest {
     assertEquals("RECORDS", track?.title)
     assertEquals("Artist Name", track?.artist)
     assertEquals(6, track?.functionId)
-    assertEquals(listOf(true), transport.drainRequests)
   }
 
   @Test
@@ -223,7 +307,55 @@ class BmapClientTest {
 
     client.connectPairedDevice(mac)
     client.disconnectPairedDevice(mac)
+  }
 
-    assertEquals(listOf(true, true), transport.drainRequests)
+  @Test
+  fun audio_mutation_requires_current_complete_settings_instead_of_inventing_defaults() {
+    val transport = FakeByteTransport()
+    val client = BmapClient(transport)
+    client.connect()
+
+    val error = runCatching { client.setAnc(false) }.exceptionOrNull()
+
+    assertTrue(error?.message.orEmpty().contains("actuales no disponibles"))
+    assertEquals(1, transport.sent.size)
+    assertEquals(BmapProtocol.OP_GET, transport.sent.single()[2].toInt() and 0x0F)
+  }
+
+  @Test
+  fun audio_mutation_preserves_unrelated_known_fields() {
+    var writtenPayload: ByteArray? = null
+    val transport =
+      FakeByteTransport { request ->
+        val fb = request[0].toInt() and 0xFF
+        val fn = request[1].toInt() and 0xFF
+        val op = request[2].toInt() and 0x0F
+        val payload =
+          if (op == BmapProtocol.OP_GET) {
+            byteArrayOf(5, 1, 2, 1, 1)
+          } else {
+            request.copyOfRange(4, request.size).also { writtenPayload = it }
+          }
+        BmapProtocol.packet(fb, fn, BmapProtocol.OP_STATUS, payload)
+      }
+    val client = BmapClient(transport)
+    client.connect()
+
+    client.setAnc(false)
+
+    assertTrue(writtenPayload!!.contentEquals(byteArrayOf(5, 1, 2, 1, 0)))
+  }
+
+  @Test
+  fun volume_mutation_requires_the_device_maximum_instead_of_assuming_one() {
+    val transport = FakeByteTransport()
+    val client = BmapClient(transport)
+    client.connect()
+
+    val error = runCatching { client.setVolume(10) }.exceptionOrNull()
+
+    assertTrue(error?.message.orEmpty().contains("actual no disponible"))
+    assertEquals(1, transport.sent.size)
+    assertEquals(BmapProtocol.OP_GET, transport.sent.single()[2].toInt() and 0x0F)
   }
 }

@@ -2,30 +2,42 @@ package com.example.bosealexcontrol.bmap
 
 import java.io.IOException
 
+class BmapOperationException(
+  val fblock: Int,
+  val function: Int,
+  val errorCode: Int?,
+) : IOException("BMAP [$fblock.$function] error=$errorCode")
+
 /** Cliente BMAP de alto nivel para QC Ultra 2 (wolverine). */
 class BmapClient(private val transport: ByteTransport) : AutoCloseable {
+  private val exchange = BmapExchange(transport)
 
   fun connect() = transport.connect()
 
   override fun close() = transport.close()
 
-  fun battery(): Int {
+  fun battery(): Int? {
     val payload = get(WolverineAddrs.BATTERY)
-    return if (payload.isNotEmpty()) payload[0].toInt() and 0xFF else -1
+    return payload.firstOrNull()?.toInt()?.and(0xFF)?.takeIf { it in 0..100 }
   }
 
-  fun productName(): String {
+  fun productName(): String? {
     val payload = get(WolverineAddrs.PRODUCT_NAME)
-    if (payload.isEmpty()) return ""
+    if (payload.isEmpty()) return null
     val start = if (payload.size > 1) 1 else 0
-    return payload.copyOfRange(start, payload.size).toString(Charsets.UTF_8).trim {
-      it <= ' ' || it == '\u0000'
-    }
+    return payload
+      .copyOfRange(start, payload.size)
+      .toString(Charsets.UTF_8)
+      .trim { it <= ' ' || it == '\u0000' }
+      .takeIf { it.isNotBlank() }
   }
 
-  fun firmware(): String {
+  fun firmware(): String? {
     val payload = get(WolverineAddrs.FIRMWARE)
-    return payload.toString(Charsets.US_ASCII).trim { it <= ' ' || it == '\u0000' }
+    return payload
+      .toString(Charsets.US_ASCII)
+      .trim { it <= ' ' || it == '\u0000' }
+      .takeIf { it.isNotBlank() }
   }
 
   fun currentModeIndex(): Int? {
@@ -40,16 +52,16 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     return AudioSettings.fromPayload(payload)
   }
 
-  fun eq(): EqBands = EqBands.fromPayload(get(WolverineAddrs.EQ))
+  fun eq(): EqBands? = EqBands.fromPayload(get(WolverineAddrs.EQ))
 
-  fun multipointEnabled(): Boolean {
+  fun multipointEnabled(): Boolean? {
     val payload = get(WolverineAddrs.MULTIPOINT)
-    return payload.isNotEmpty() && (payload[0].toInt() and 0x02) != 0
+    return payload.firstOrNull()?.let { (it.toInt() and 0x02) != 0 }
   }
 
-  fun volume(): VolumeInfo {
+  fun volume(): VolumeInfo? {
     val payload = get(WolverineAddrs.VOLUME)
-    if (payload.isEmpty()) return VolumeInfo(0, 31, false)
+    if (payload.size < 5) return null
     // SimpleVolumeInfo-like: target, actual, muted...
     val level =
       when {
@@ -57,18 +69,20 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
         else -> payload[0].toInt() and 0xFF
       }
     val muted = payload.size >= 3 && payload[2].toInt() != 0
-    val max =
-      when {
-        payload.size >= 5 -> payload[4].toInt() and 0xFF
-        else -> 31
-      }.coerceAtLeast(1)
-    return VolumeInfo(level.coerceIn(0, max), max, muted)
+    val max = payload[4].toInt() and 0xFF
+    if (max <= 0 || level !in 0..max) return null
+    return VolumeInfo(level, max, muted)
   }
 
   fun shortcut(): ButtonMapping? {
     val (fb, fn) = WolverineAddrs.BUTTONS
-    val raw = transport.sendRecv(BmapProtocol.packet(fb, fn, BmapProtocol.OP_GET), drain = true)
-    val packets = BmapProtocol.parseAll(raw)
+    val packets =
+      exchange.transact(
+        request = BmapProtocol.packet(fb, fn, BmapProtocol.OP_GET),
+        fblock = fb,
+        function = fn,
+        completion = BmapExchange.Completion.UntilQuiet,
+      )
     val candidates =
       packets
         .filter { it.fblock == fb && it.func == fn && it.payload.size >= 3 }
@@ -84,18 +98,19 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
       event = chosen[1].toInt() and 0xFF,
       action = action,
       actionName = ShortcutActions.name(action),
-      supportedActions = supported.ifEmpty { ShortcutActions.OPTIONS },
+      supportedActions = supported,
     )
   }
 
   fun pairedDevices(): List<PairedBtDevice> {
     val (fb, fn) = WolverineAddrs.LIST_DEVICES
-    val raw =
-      transport.sendRecv(
-        BmapProtocol.packet(fb, fn, BmapProtocol.OP_GET),
-        drain = true,
+    val packets =
+      exchange.transact(
+        request = BmapProtocol.packet(fb, fn, BmapProtocol.OP_GET),
+        fblock = fb,
+        function = fn,
+        completion = BmapExchange.Completion.UntilQuiet,
       )
-    val packets = BmapProtocol.parseAll(raw)
     val macs = linkedSetOf<String>()
     for (pkt in packets) {
       if (pkt.fblock != fb || pkt.func != fn) continue
@@ -103,8 +118,11 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
       macs += extractMacList(pkt.payload)
     }
     return macs.map { mac ->
-      runCatching { deviceInfo(mac) }.getOrNull()
-        ?: PairedBtDevice(mac, mac, connected = false)
+      try {
+        deviceInfo(mac)
+      } catch (_: BmapOperationException) {
+        null
+      } ?: PairedBtDevice(mac, mac, connected = false)
     }
   }
 
@@ -112,12 +130,13 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
   fun deviceInfo(mac: String): PairedBtDevice? {
     val macBytes = macToBytes(mac) ?: return null
     val (fb, fn) = WolverineAddrs.DEVICE_INFO
-    val raw =
-      transport.sendRecv(
-        BmapProtocol.packet(fb, fn, BmapProtocol.OP_GET, macBytes),
-        drain = true,
+    val packets =
+      exchange.transact(
+        request = BmapProtocol.packet(fb, fn, BmapProtocol.OP_GET, macBytes),
+        fblock = fb,
+        function = fn,
+        completion = BmapExchange.Completion.UntilQuiet,
       )
-    val packets = BmapProtocol.parseAll(raw)
     val payload =
       packets
         .firstOrNull {
@@ -157,55 +176,33 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
   }
 
   /**
+   * Estado de reproducción (`AudioManagementStatus` GET `[5.4]`).
+   * Payload: `[status:u8][positionHi][positionLo]` (BE), como Bose Music.
+   */
+  fun fetchAudioStatus(): AudioPlaybackStatus? {
+    val payload = get(WolverineAddrs.AUDIO_STATUS)
+    if (payload.isEmpty()) return null
+    if (payload.size < 3) throw IOException("Audio status truncado: ${payload.size} bytes")
+    val status = payload[0].toInt() and 0xFF
+    val position = ((payload[1].toInt() and 0xFF) shl 8) or (payload[2].toInt() and 0xFF)
+    return AudioPlaybackStatus(status = status, trackPosition = position)
+  }
+
+  /**
    * Now playing vía el mismo camino que Bose Music: START `[5.6]`, acumula STATUS
    * (`attr` + UTF-8) hasta RESULT. Null si no hay título/artista o el firmware falla.
    */
-  fun probeNowPlaying(): BmapTrackInfo? = fetchNowPlaying()
-
-  /**
-   * Solicita metadatos de pista (`AudioManagementNowPlaying`).
-   * Bose: `sendCommandForResponse(StartPacket, Result.class)` mientras el handler
-   * acumula STATUS por atributo.
-   */
+  /** Solicita y acumula metadatos de pista (`AudioManagementNowPlaying`). */
   fun fetchNowPlaying(): BmapTrackInfo? {
     val (fb, fn) = WolverineAddrs.NOW_PLAYING
-    val raw =
-      transport.sendRecv(
-        BmapProtocol.packet(fb, fn, BmapProtocol.OP_START),
-        drain = true,
+    val packets =
+      exchange.transact(
+        request = BmapProtocol.packet(fb, fn, BmapProtocol.OP_START),
+        fblock = fb,
+        function = fn,
+        completion = BmapExchange.Completion.UntilResult,
       )
-    return parseNowPlayingExchange(BmapProtocol.parseAll(raw).filter { it.fblock == fb && it.func == fn })
-  }
-
-  /** Resumen anonimizado del intercambio START `[5.6]` (sin texto de pista). */
-  fun probeNowPlayingSummary(): String {
-    val (fb, fn) = WolverineAddrs.NOW_PLAYING
-    val raw =
-      runCatching {
-          transport.sendRecv(
-            BmapProtocol.packet(fb, fn, BmapProtocol.OP_START),
-            drain = true,
-          )
-        }
-        .getOrNull()
-        ?: return "[$fb.$fn] START timeout/empty"
-    val packets = BmapProtocol.parseAll(raw).filter { it.fblock == fb && it.func == fn }
-    if (packets.isEmpty()) return "[$fb.$fn] START no matching frames"
-    val ops =
-      packets.joinToString(",") { p ->
-        when (p.operator) {
-          BmapProtocol.OP_PROCESSING -> "PROC"
-          BmapProtocol.OP_STATUS -> "STATUS(len=${p.payload.size},attr=${p.payload.firstOrNull()?.toInt()?.and(0xFF)})"
-          BmapProtocol.OP_RESULT -> "RESULT"
-          BmapProtocol.OP_ERROR ->
-            "ERROR(code=${p.payload.firstOrNull()?.toInt()?.and(0xFF)})"
-          else -> "op=${p.operator}"
-        }
-      }
-    val track = parseNowPlayingExchange(packets)
-    val titleLen = track?.title?.length ?: 0
-    val artistLen = track?.artist?.length ?: 0
-    return "[$fb.$fn] frames=${packets.size} $ops titleChars=$titleLen artistChars=$artistLen"
+    return parseNowPlayingExchange(packets)
   }
 
   internal fun parseNowPlayingExchange(packets: List<BmapPacket>): BmapTrackInfo? {
@@ -249,6 +246,7 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
   }
 
   fun setMode(index: Int, announce: Boolean = false) {
+    require(index in 0..31) { "mode index out of range" }
     val (fb, fn) = WolverineAddrs.CURRENT_MODE
     val resp =
       request(fb, fn, BmapProtocol.OP_START, byteArrayOf(index.toByte(), if (announce) 1 else 0))
@@ -262,29 +260,32 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
   }
 
   fun setCnc(level: Int, known: AudioSettings? = null) {
-    val current = known ?: audioSettings() ?: AudioSettings(level, false, 0, false, true)
-    setAudioSettings(current.copy(cncLevel = level.coerceIn(0, 10), autoCnc = false))
+    require(level in 0..10) { "CNC level out of range" }
+    val current = requireAudioSettings(known)
+    setAudioSettings(current.copy(cncLevel = level, autoCnc = false))
   }
 
   fun setAnc(enabled: Boolean, known: AudioSettings? = null) {
-    val current = known ?: audioSettings() ?: AudioSettings(5, false, 0, false, enabled)
-    setAudioSettings(current.copy(ancOn = enabled, autoCnc = false))
+    val current = requireAudioSettings(known)
+    setAudioSettings(current.copy(ancOn = enabled))
   }
 
   fun setWind(enabled: Boolean, known: AudioSettings? = null) {
-    val current = known ?: audioSettings() ?: AudioSettings(5, false, 0, enabled, true)
-    setAudioSettings(current.copy(windBlock = enabled, autoCnc = false))
+    val current = requireAudioSettings(known)
+    setAudioSettings(current.copy(windBlock = enabled))
   }
 
   fun setSpatial(mode: Int, known: AudioSettings? = null) {
-    val current = known ?: audioSettings() ?: AudioSettings(5, false, mode, false, true)
-    setAudioSettings(current.copy(spatial = mode.coerceIn(0, 2), autoCnc = false))
+    require(mode in 0..2) { "spatial mode out of range" }
+    val current = requireAudioSettings(known)
+    setAudioSettings(current.copy(spatial = mode))
   }
 
   fun setEq(bass: Int, mid: Int, treble: Int) {
+    require(listOf(bass, mid, treble).all { it in -10..10 }) { "EQ band out of range" }
     val (fb, fn) = WolverineAddrs.EQ
     listOf(bass to 0, mid to 1, treble to 2).forEach { (value, band) ->
-      val v = value.coerceIn(-10, 10)
+      val v = value
       val resp =
         request(fb, fn, BmapProtocol.OP_SETGET, byteArrayOf((v and 0xFF).toByte(), band.toByte()))
       if (resp.isError) throw IOException("EQ banda $band fallo")
@@ -298,8 +299,9 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
   }
 
   fun setVolume(level: Int, known: VolumeInfo? = null) {
-    val info = known ?: runCatching { volume() }.getOrDefault(VolumeInfo(level, 31, false))
-    val v = level.coerceIn(0, info.max)
+    val info = known ?: volume() ?: throw IOException("Volumen actual no disponible")
+    require(level in 0..info.max) { "volume level out of range" }
+    val v = level
     val (fb, fn) = WolverineAddrs.VOLUME
     // Prefer SETGET with target volume byte
     val resp = request(fb, fn, BmapProtocol.OP_SETGET, byteArrayOf(v.toByte()))
@@ -311,6 +313,7 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
   }
 
   fun setShortcut(action: Int, event: Int = 9) {
+    require(action in 0..255 && event in 0..255) { "shortcut value out of range" }
     // Shortcut button 0x80, default long_press (9)
     val (fb, fn) = WolverineAddrs.BUTTONS
     val resp =
@@ -328,7 +331,14 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     val (fb, fn) = WolverineAddrs.CONNECT_DEVICE
     // DeviceManagement.Connect START: [0x00, MAC…]
     val payload = byteArrayOf(0x00) + macBytes
-    val resp = request(fb, fn, BmapProtocol.OP_START, payload, drain = true)
+    val resp =
+      request(
+        fb,
+        fn,
+        BmapProtocol.OP_START,
+        payload,
+        completion = BmapExchange.Completion.UntilQuiet,
+      )
     if (resp.isError) throw IOException("Connect dispositivo fallo")
   }
 
@@ -336,7 +346,14 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     val macBytes = macToBytes(mac) ?: throw IOException("MAC invalida")
     val (fb, fn) = WolverineAddrs.DISCONNECT_DEVICE
     // DeviceManagement.Disconnect START: payload = MAC (6 bytes)
-    val resp = request(fb, fn, BmapProtocol.OP_START, macBytes, drain = true)
+    val resp =
+      request(
+        fb,
+        fn,
+        BmapProtocol.OP_START,
+        macBytes,
+        completion = BmapExchange.Completion.UntilQuiet,
+      )
     if (resp.isError) throw IOException("Disconnect dispositivo fallo")
   }
 
@@ -348,28 +365,29 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
         fn,
         BmapProtocol.OP_START,
         byteArrayOf(0x01),
-        drain = true,
-        requireTerminal = true,
+        completion = BmapExchange.Completion.UntilResult,
       )
     if (resp.isError) throw IOException("Pairing mode fallo")
   }
 
   fun snapshot(): DeviceSnapshot {
-    val modeIdx = runCatching { currentModeIndex() }.getOrNull()
-    val settings = runCatching { audioSettings() }.getOrNull()
-    val eq = runCatching { eq() }.getOrNull()
-    val vol = runCatching { volume() }.getOrNull()
-    val shortcut = runCatching { shortcut() }.getOrNull()
-    val multipoint = runCatching { multipointEnabled() }.getOrNull()
-    val paired = runCatching { pairedDevices() }.getOrDefault(emptyList())
-    val sourceMac = runCatching { activeSourceMac() }.getOrNull()
+    val modeIdx = optionalCapability { currentModeIndex() }
+    val settings = optionalCapability { audioSettings() }
+    val eq = optionalCapability { eq() }
+    val vol = optionalCapability { volume() }
+    val shortcut = optionalCapability { shortcut() }
+    val multipoint = optionalCapability { multipointEnabled() }
+    val paired = optionalCapability { pairedDevices() }
+    val sourceMac = optionalCapability { activeSourceMac() }
+    val playback = optionalCapability { fetchAudioStatus() }
     return DeviceSnapshot(
-      name = runCatching { productName() }.getOrDefault(""),
-      firmware = runCatching { firmware() }.getOrDefault(""),
-      batteryPercent = runCatching { battery() }.getOrDefault(-1),
+      name = optionalCapability { productName() },
+      firmware = optionalCapability { firmware() },
+      batteryPercent = optionalCapability { battery() },
       modeIndex = modeIdx,
       modeName = modeIdx?.let { ModeNames.name(it) },
       cncLevel = settings?.cncLevel,
+      autoCnc = settings?.autoCnc,
       ancOn = settings?.ancOn,
       windBlock = settings?.windBlock,
       spatial = settings?.spatial,
@@ -380,6 +398,7 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
       pairedDevices = paired,
       activeSourceMac = sourceMac,
       track = null,
+      transportPlaying = playback?.isPlaying,
     )
   }
 
@@ -461,10 +480,20 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     val resp = request(addr.first, addr.second, BmapProtocol.OP_GET)
     if (resp.isError) {
       val code = resp.payload.firstOrNull()?.toInt()?.and(0xFF)
-      throw IOException("GET [${addr.first}.${addr.second}] error=$code")
+      throw BmapOperationException(addr.first, addr.second, code)
     }
     return resp.payload
   }
+
+  private inline fun <T> optionalCapability(block: () -> T): T? =
+    try {
+      block()
+    } catch (_: BmapOperationException) {
+      null
+    }
+
+  private fun requireAudioSettings(known: AudioSettings?): AudioSettings =
+    known ?: audioSettings() ?: throw IOException("Audio settings actuales no disponibles")
 
   private fun request(
     fblock: Int,
@@ -473,8 +502,7 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     payload: ByteArray = ByteArray(0),
     deviceId: Int = 0,
     portNum: Int = 0,
-    drain: Boolean = false,
-    requireTerminal: Boolean = false,
+    completion: BmapExchange.Completion = BmapExchange.Completion.FirstResponse,
   ): BmapPacket {
     val packet =
       BmapProtocol.packet(
@@ -485,14 +513,19 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
         deviceId = deviceId,
         portNum = portNum,
       )
-    val raw = transport.sendRecv(packet, drain = drain)
-    val parsed = BmapProtocol.parseAll(raw)
-    if (parsed.isEmpty()) throw IOException("Respuesta BMAP vacia/truncada")
-    val matching = parsed.filter { it.fblock == fblock && it.func == func }
+    val matching =
+      exchange.transact(
+        request = packet,
+        fblock = fblock,
+        function = func,
+        completion = completion,
+      )
     if (matching.isEmpty()) throw IOException("Respuesta BMAP no correlacionada")
-    // Prefer RESULT/STATUS/ERROR over PROCESSING when several frames arrive.
+    // Un ERROR invalida el intercambio aunque el firmware emita despues otro frame correlacionado.
+    matching.lastOrNull { it.isError }?.let { return it }
+    // Prefer RESULT/STATUS over PROCESSING when several frames arrive.
     val terminal = matching.lastOrNull { it.operator != BmapProtocol.OP_PROCESSING }
-    if (requireTerminal && terminal == null) {
+    if (completion == BmapExchange.Completion.UntilResult && terminal == null) {
       throw IOException("Operacion BMAP sin resultado final")
     }
     return terminal ?: matching.last()

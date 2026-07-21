@@ -19,6 +19,9 @@ HeadsetSession
 BmapClient
     │ paquetes y semántica BMAP
     ▼
+BmapExchange
+    │ buffering, correlación y terminalidad
+    ▼
 ByteTransport
     │
     ├── SppTransport (Android/RFCOMM)
@@ -35,11 +38,14 @@ No depende de Android. Contiene:
 
 - `BmapProtocol`: framing y parsing de paquetes.
 - `BmapClient`: operaciones de alto nivel y proyección a `DeviceSnapshot`.
+- `BmapExchange`: transacciones serializadas, buffering incremental y correlación de respuestas.
 - `HeadsetSession`: propietario del ciclo de conexión y de `HeadsetState`.
 - `HeadsetControlShell` y modelos: interface independiente de Compose.
 - `FakeByteTransport`: adapter determinista para pruebas.
 
-`HeadsetSession` es el único propietario del cliente y transporte activos. Serializa las operaciones de dispositivo a través del transporte, mueve I/O fuera del hilo principal y publica un único `StateFlow`.
+`HeadsetSession` es el único propietario del cliente y transporte activos. Serializa conexión,
+desconexión, refresh y mutaciones mediante un único coordinador, mueve I/O fuera del hilo principal y
+publica un único `StateFlow`. Una generación de conexión invalida resultados de trabajos antiguos.
 
 ### `:app`
 
@@ -51,8 +57,8 @@ Contiene los adapters Android y la presentación:
 - `HeadsetConnectionService`: FGS `connectedDevice` + card MediaStyle de controles.
 - `HeadsetCompanionService` / `CompanionPresence`: presence Classic (API 31+).
 - `LocalNowPlayingSource` / `HeadsetNotificationListener`: MediaSession local opt-in.
-- `DefaultHeadsetControlShell`: proyecta `HeadsetState` a `ShellModel`.
-- `HeadsetRuntime`: fusiona fuente BMAP + pista local en `NowPlayingChrome`.
+- `DefaultHeadsetControlShell`: única proyección de `HeadsetState` + entorno Android a `ShellModel`.
+- `HeadsetRuntime`: posee la sesión y expone solo `ShellModel`/`ShellIntent` a sus adapters.
 - `HeadsetViewModel`: observa el runtime; no cierra el socket al destruir la UI.
 - `MainScreen`: render declarativo Material 3.
 - `DevicePreferences`: tema, autoconexión y segundo plano.
@@ -61,7 +67,9 @@ Contiene los adapters Android y la presentación:
 
 ### `ByteTransport`
 
-Su interface es conexión, cierre y una transacción `sendRecv`. Los callers no conocen sockets, SDP, canales RFCOMM ni timeouts. Las transacciones deben estar serializadas porque las respuestas BMAP comparten el mismo stream.
+Su interface es conexión, cierre, escritura y lectura de chunks con timeout. Los callers no conocen
+sockets, SDP ni canales RFCOMM. `BmapExchange`, no el adapter, posee framing incremental,
+serialización, correlación por fblock/function y criterios STATUS/RESULT/ERROR.
 
 ### `DeviceDirectory`
 
@@ -71,7 +79,11 @@ Solo devuelve dispositivos bonded. La app no hace discovery BLE y no solicita `B
 
 - Nunca publica `connected = true` antes de conectar y obtener un snapshot inicial.
 - `connect()` es idempotente si ya hay transporte vivo a la misma dirección.
-- Una mutación correcta vuelve a leer el snapshot en vez de asumir el nuevo valor.
+- Una mutación proyecta inmediatamente su valor optimista y luego ejecuta una confirmación dirigida
+  en segundo plano. La respuesta física sustituye la proyección; un fallo revierte al último snapshot
+  confirmado, conserva mutaciones posteriores pendientes y publica un error recuperable.
+- Los writes de valor pueden coalescer al último valor pendiente. Las acciones discretas de
+  transporte nunca se coalescen.
 - Cualquier fallo de conexión limpia cliente y transporte.
 - El último dispositivo elegido y la preferencia de autoconexión se guardan mediante `SessionSettings`.
 - Las operaciones sin cliente activo no envían comandos.
@@ -79,7 +91,9 @@ Solo devuelve dispositivos bonded. La app no hace discovery BLE y no solicita `B
 
 ### `HeadsetControlShell`
 
-Compose conoce `ShellModel` y `ShellIntent`, no `BmapClient`. El shell traduce controles rápidos y completos a `HeadsetCommand`, además de mantener navegación efímera de sheets y modales.
+Compose conoce únicamente `ShellModel` y `ShellIntent`: no importa modelos BMAP ni construye
+`HeadsetCommand`. El shell traduce controles rápidos y completos, fusiona reproducción local/BMAP y
+mantiene navegación efímera de sheets y modales. La notificación consume el mismo modelo inmutable.
 
 ## Dónde hacer cada cambio
 
@@ -95,6 +109,7 @@ Compose conoce `ShellModel` y `ShellIntent`, no `BmapClient`. El shell traduce c
 ## Deuda conocida
 
 - El namespace conserva el nombre inicial `com.example.bosealexcontrol`; su migración debe ser un cambio aislado.
-- `BmapClient` es síncrono y `SppTransport` usa polling con pequeños sleeps; `HeadsetSession` lo confina al dispatcher de I/O.
-- Falta cobertura unitaria directa de `HeadsetSession` y `DefaultHeadsetControlShell`.
+- `BmapClient` es síncrono y `SppTransport` aún sondea `InputStream.available()` con sleeps breves;
+  `HeadsetSession` lo confina al dispatcher de I/O y `BmapExchange` conserva frames parciales.
+- Faltan pruebas Android del lifecycle real del FGS/Companion y validación prolongada con pantalla apagada.
 - La pantalla principal es todavía un archivo Compose grande y deberá extraerse por superficies coherentes, sin mover estado de dominio a la UI.

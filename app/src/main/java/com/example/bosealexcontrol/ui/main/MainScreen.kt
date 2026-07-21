@@ -58,7 +58,6 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SpatialAudio
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Tune
-import com.example.bosealexcontrol.headset.TransportAction
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -100,10 +99,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.bosealexcontrol.R
-import com.example.bosealexcontrol.bmap.ModeNames
-import com.example.bosealexcontrol.bmap.ShortcutActions
-import com.example.bosealexcontrol.bmap.SpatialModes
-import com.example.bosealexcontrol.headset.HeadsetCommand
 import com.example.bosealexcontrol.shell.ConnectionPhase
 import com.example.bosealexcontrol.shell.ModalDestination
 import com.example.bosealexcontrol.shell.SheetAnchor
@@ -159,6 +154,7 @@ fun MainScreen(
 
   LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
     viewModel.refreshLocalMediaAccess()
+    viewModel.refreshPlayback()
   }
 
   HeadsetShellScaffold(
@@ -299,9 +295,8 @@ private fun HomeContent(
     verticalArrangement = Arrangement.spacedBy(18.dp),
   ) {
     item { ProductHero(model) }
-    item { NowPlayingBanner(model, onIntent) }
     item { ConnectionBanner(model, onIntent) }
-    item { VolumeStrip(model, onIntent) }
+    item { PlaybackCard(model, onIntent) }
     item {
       Text(
         "Controles",
@@ -353,11 +348,54 @@ private fun ProductHero(model: ShellModel) {
   }
 }
 
+/**
+ * Card unificada: pista / fuente + transporte + volumen (patrón mini-player + slider).
+ * Visible siempre; la sección de reproducción solo con sesión conectada.
+ */
+@Composable
+private fun PlaybackCard(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
+  val connected = model.connection.phase == ConnectionPhase.Connected
+  var slider by remember(model.quick.volumeLevel) {
+    mutableFloatStateOf(model.quick.volumeLevel?.toFloat() ?: 0f)
+  }
+  ElevatedCard(
+    shape = RoundedCornerShape(28.dp),
+    colors =
+      CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      if (connected) {
+        NowPlayingHeader(model)
+        TransportControls(model, onIntent)
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+      }
+      VolumeControls(
+        slider = slider,
+        onSliderChange = { slider = it },
+        onSliderFinished = {
+          if (model.quick.volumeLevel != null && model.quick.volumeMax != null) {
+            onIntent(ShellIntent.SetVolume(slider.toInt()))
+          }
+        },
+        volumeMax = model.quick.volumeMax,
+        enabled =
+          connected &&
+            !model.busy &&
+            model.quick.volumeLevel != null &&
+            model.quick.volumeMax != null,
+      )
+    }
+  }
+}
+
+/** Variante compacta para el sheet de Fuente (sin slider de volumen). */
 @Composable
 private fun NowPlayingBanner(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
   if (model.connection.phase != ConnectionPhase.Connected) return
-  val line = model.nowPlaying?.displayLine()
-  val canTransport = !model.busy
   Surface(
     shape = RoundedCornerShape(18.dp),
     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -367,62 +405,118 @@ private fun NowPlayingBanner(model: ShellModel, onIntent: (ShellIntent) -> Unit)
       modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-      ) {
-        Icon(Icons.Outlined.MusicNote, contentDescription = null)
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            "Reproduciendo",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          Text(
-            line ?: "Fuente multipunto (sin metadatos de pista)",
-            style = MaterialTheme.typography.bodyMedium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
-      }
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        IconButton(
-          onClick = {
-            onIntent(ShellIntent.Apply(HeadsetCommand.Transport(TransportAction.Previous)))
-          },
-          enabled = canTransport,
-        ) {
-          Icon(Icons.Filled.SkipPrevious, contentDescription = "Anterior")
-        }
-        IconButton(
-          onClick = {
-            val action =
-              if (model.connection.transportPlaying) TransportAction.Pause
-              else TransportAction.Play
-            onIntent(ShellIntent.Apply(HeadsetCommand.Transport(action)))
-          },
-          enabled = canTransport,
-        ) {
-          Icon(
-            if (model.connection.transportPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-            contentDescription = if (model.connection.transportPlaying) "Pausa" else "Play",
-          )
-        }
-        IconButton(
-          onClick = {
-            onIntent(ShellIntent.Apply(HeadsetCommand.Transport(TransportAction.Next)))
-          },
-          enabled = canTransport,
-        ) {
-          Icon(Icons.Filled.SkipNext, contentDescription = "Siguiente")
-        }
-      }
+      NowPlayingHeader(model)
+      TransportControls(model, onIntent)
     }
+  }
+}
+
+@Composable
+private fun NowPlayingHeader(model: ShellModel) {
+  val line = model.nowPlaying?.displayLine()
+  Row(
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
+    Surface(
+      color = MaterialTheme.colorScheme.primaryContainer,
+      shape = CircleShape,
+    ) {
+      Icon(
+        Icons.Outlined.MusicNote,
+        contentDescription = null,
+        modifier = Modifier.padding(10.dp).size(22.dp),
+      )
+    }
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+        "Reproduciendo",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      Text(
+        line ?: "Fuente multipunto (sin metadatos de pista)",
+        style = MaterialTheme.typography.bodyMedium,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
+}
+
+@Composable
+private fun TransportControls(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
+  val canTransport = !model.busy
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceEvenly,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    IconButton(
+      onClick = {
+        onIntent(ShellIntent.Previous)
+      },
+      enabled = canTransport,
+    ) {
+      Icon(Icons.Filled.SkipPrevious, contentDescription = "Anterior")
+    }
+    IconButton(
+      onClick = {
+        onIntent(
+          if (model.connection.transportPlaying == true) ShellIntent.Pause else ShellIntent.Play,
+        )
+      },
+      enabled = canTransport,
+    ) {
+      Icon(
+        if (model.connection.transportPlaying == true) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+        contentDescription = if (model.connection.transportPlaying == true) "Pausa" else "Play",
+      )
+    }
+    IconButton(
+      onClick = {
+        onIntent(ShellIntent.Next)
+      },
+      enabled = canTransport,
+    ) {
+      Icon(Icons.Filled.SkipNext, contentDescription = "Siguiente")
+    }
+  }
+}
+
+@Composable
+private fun VolumeControls(
+  slider: Float,
+  onSliderChange: (Float) -> Unit,
+  onSliderFinished: () -> Unit,
+  volumeMax: Int?,
+  enabled: Boolean,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Icon(
+      Icons.AutoMirrored.Outlined.VolumeUp,
+      contentDescription = null,
+      tint = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.size(22.dp),
+    )
+    Slider(
+      value = slider,
+      onValueChange = onSliderChange,
+      onValueChangeFinished = onSliderFinished,
+      valueRange = 0f..(volumeMax?.toFloat()?.coerceAtLeast(1f) ?: 1f),
+      enabled = enabled,
+      modifier = Modifier.weight(1f),
+    )
+    Text(
+      volumeMax?.let { "${slider.toInt()} / $it" } ?: "—",
+      color = MaterialTheme.colorScheme.primary,
+      style = MaterialTheme.typography.labelLarge,
+      fontWeight = FontWeight.SemiBold,
+    )
   }
 }
 
@@ -473,56 +567,6 @@ private fun ConnectionBanner(model: ShellModel, onIntent: (ShellIntent) -> Unit)
       if (!model.busy && phase != ConnectionPhase.BluetoothOff) {
         TextButton(onClick = { onIntent(ShellIntent.Connect) }) { Text("Conectar") }
       }
-    }
-  }
-}
-
-@Composable
-private fun VolumeStrip(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
-  var slider by remember(model.quick.volumeLevel) {
-    mutableFloatStateOf(model.quick.volumeLevel.toFloat())
-  }
-  ElevatedCard(
-    shape = RoundedCornerShape(28.dp),
-    colors =
-      CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-    modifier = Modifier.fillMaxWidth(),
-  ) {
-    Column(
-      modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Surface(
-          color = MaterialTheme.colorScheme.primaryContainer,
-          shape = CircleShape,
-        ) {
-          Icon(
-            Icons.AutoMirrored.Outlined.VolumeUp,
-            contentDescription = null,
-            modifier = Modifier.padding(10.dp).size(22.dp),
-          )
-        }
-        Spacer(Modifier.width(12.dp))
-        Text("Volumen", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.weight(1f))
-        Text(
-          "${slider.toInt()} / ${model.quick.volumeMax}",
-          color = MaterialTheme.colorScheme.primary,
-          style = MaterialTheme.typography.titleMedium,
-          fontWeight = FontWeight.SemiBold,
-        )
-      }
-      Slider(
-        value = slider,
-        onValueChange = { slider = it },
-        onValueChangeFinished = { onIntent(ShellIntent.SetVolume(slider.toInt())) },
-        valueRange = 0f..model.quick.volumeMax.toFloat().coerceAtLeast(1f),
-        enabled = model.connection.phase == ConnectionPhase.Connected && !model.busy,
-      )
     }
   }
 }
@@ -663,7 +707,7 @@ private fun ModesPanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
     description = "Cambia el perfil de escucha guardado en tus auriculares.",
   )
   FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    ModeNames.OPTIONS.forEach { (index, label) ->
+    model.quick.modeOptions.forEach { (index, label) ->
       FilterChip(
         selected = model.quick.modeIndex == index,
         onClick = { onIntent(ShellIntent.SetMode(index)) },
@@ -692,7 +736,7 @@ private fun NoisePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
     subtitle = "Reduce las ráfagas captadas por los micrófonos",
     checked = model.full.windBlock == true,
     enabled = !model.busy && model.connection.phase == ConnectionPhase.Connected,
-    onCheckedChange = { onIntent(ShellIntent.Apply(HeadsetCommand.SetWind(it))) },
+    onCheckedChange = { onIntent(ShellIntent.SetWind(it)) },
   )
   var cnc by remember(model.quick.cncLevel) {
     mutableFloatStateOf((model.quick.cncLevel ?: 5).toFloat())
@@ -721,10 +765,10 @@ private fun ImmersivePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
     description = "Elige cómo se posiciona el escenario sonoro alrededor de ti.",
   )
   FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    SpatialModes.OPTIONS.forEach { (id, label) ->
+    model.quick.spatialOptions.forEach { (id, label) ->
       FilterChip(
         selected = model.quick.spatial == id,
-        onClick = { onIntent(ShellIntent.Apply(HeadsetCommand.SetSpatial(id))) },
+        onClick = { onIntent(ShellIntent.SetSpatial(id)) },
         enabled = !model.busy && model.connection.phase == ConnectionPhase.Connected,
         label = { Text(label) },
       )
@@ -775,7 +819,7 @@ private fun EqPanel(model: ShellModel, onIntent: (ShellIntent) -> Unit, disabled
   Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
     TextButton(
       onClick = {
-        onIntent(ShellIntent.Apply(HeadsetCommand.SetEq(bass.toInt(), mid.toInt(), treble.toInt())))
+        onIntent(ShellIntent.SetEq(bass.toInt(), mid.toInt(), treble.toInt()))
       },
       enabled = !disabled,
     ) {
@@ -798,12 +842,12 @@ private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
     subtitle = "Permite mantener dos fuentes conectadas",
     checked = model.full.multipoint == true,
     enabled = canMutate,
-    onCheckedChange = { onIntent(ShellIntent.Apply(HeadsetCommand.SetMultipoint(it))) },
+    onCheckedChange = { onIntent(ShellIntent.SetMultipoint(it)) },
   )
   if (model.full.pairedDevices.isNotEmpty()) {
     Text("Fuentes guardadas", style = MaterialTheme.typography.titleMedium)
     model.full.pairedDevices.forEach { device ->
-      val isActive = device.mac.equals(model.full.activeSourceMac, ignoreCase = true)
+      val isActive = device.address.equals(model.full.activeSourceMac, ignoreCase = true)
       Surface(
         color =
           if (isActive) MaterialTheme.colorScheme.primaryContainer
@@ -833,10 +877,7 @@ private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
             checked = device.connected,
             enabled = canMutate,
             onCheckedChange = { enable ->
-              val command =
-                if (enable) HeadsetCommand.ConnectPaired(device.mac)
-                else HeadsetCommand.DisconnectPaired(device.mac)
-              onIntent(ShellIntent.Apply(command))
+              onIntent(ShellIntent.SetPairedConnection(device.address, enable))
             },
           )
         }
@@ -857,7 +898,7 @@ private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
       Column(modifier = Modifier.weight(1f)) {
         Text("Auriculares actuales", style = MaterialTheme.typography.titleMedium)
         Text(
-          model.connection.selectedAddress ?: "Sin dispositivo seleccionado",
+          model.connection.selectedDeviceName ?: "Sin dispositivo seleccionado",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -889,13 +930,12 @@ private fun ShortcutPanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
     title = "Acceso directo",
     description = "Asigna la acción de pulsación larga del botón de los auriculares.",
   )
-  val availableActions =
-    model.full.shortcut?.supportedActions?.takeIf { it.isNotEmpty() } ?: ShortcutActions.OPTIONS
+  val availableActions = model.full.shortcut?.options.orEmpty()
   FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
     availableActions.forEach { (id, label) ->
       FilterChip(
         selected = model.full.shortcut?.action == id,
-        onClick = { onIntent(ShellIntent.Apply(HeadsetCommand.SetShortcut(id))) },
+        onClick = { onIntent(ShellIntent.SetShortcut(id)) },
         enabled = !model.busy && model.connection.phase == ConnectionPhase.Connected,
         label = { Text(label) },
       )
@@ -1133,7 +1173,7 @@ private fun PairingModal(onIntent: (ShellIntent) -> Unit) {
     )
     TextButton(
       onClick = {
-        onIntent(ShellIntent.Apply(HeadsetCommand.EnterPairing))
+        onIntent(ShellIntent.EnterPairing)
         onIntent(ShellIntent.DismissModal)
       },
       modifier = Modifier.align(Alignment.End),
@@ -1189,7 +1229,7 @@ private fun DevicePickerModal(
           Column(modifier = Modifier.weight(1f)) {
             Text(device.name, style = MaterialTheme.typography.titleMedium)
             Text(
-              device.address,
+              if (device.preferred) "Auriculares compatibles" else "Dispositivo emparejado",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -1,21 +1,35 @@
 package com.example.bosealexcontrol.shell
 
+import com.example.bosealexcontrol.bmap.ModeNames
 import com.example.bosealexcontrol.bmap.SpatialModes
 import com.example.bosealexcontrol.headset.HeadsetCommand
 import com.example.bosealexcontrol.headset.HeadsetSession
 import com.example.bosealexcontrol.headset.HeadsetState
+import com.example.bosealexcontrol.headset.TransportAction
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class ShellEnvironment(
+  val backgroundSession: Boolean = true,
+  val companionReady: Boolean = false,
+  val localMediaAccess: Boolean = false,
+  val localTitle: String? = null,
+  val localArtist: String? = null,
+)
+
+/** Unica implementation que proyecta estado de sesion + entorno Android a presentacion. */
 class DefaultHeadsetControlShell(
   private val session: HeadsetSession,
   private val scope: CoroutineScope,
+  private val environment: StateFlow<ShellEnvironment> = MutableStateFlow(ShellEnvironment()),
+  private val onBackgroundSessionChanged: (Boolean) -> Unit = {},
 ) : HeadsetControlShell {
   private val _model = MutableStateFlow(ShellModel())
   override val model: StateFlow<ShellModel> = _model.asStateFlow()
@@ -23,13 +37,14 @@ class DefaultHeadsetControlShell(
   private var sheetNav = SheetChrome()
   private var modal: ModalChrome? = null
   private var sourceRefreshJob: Job? = null
+  private val projectionJob: Job
 
   init {
-    scope.launch {
-      session.state.collect { state ->
-        _model.value = project(state)
+    projectionJob =
+      scope.launch {
+        combine(session.state, environment) { state, env -> project(state, env) }
+          .collect { _model.value = it }
       }
-    }
   }
 
   override fun dispatch(intent: ShellIntent) {
@@ -38,7 +53,21 @@ class DefaultHeadsetControlShell(
       is ShellIntent.SetMode -> session.apply(HeadsetCommand.SetMode(intent.index))
       is ShellIntent.SetAnc -> session.apply(HeadsetCommand.SetAnc(intent.enabled))
       is ShellIntent.SetCnc -> session.apply(HeadsetCommand.SetCnc(intent.level))
-      is ShellIntent.Apply -> session.apply(intent.command)
+      is ShellIntent.SetWind -> session.apply(HeadsetCommand.SetWind(intent.enabled))
+      is ShellIntent.SetSpatial -> session.apply(HeadsetCommand.SetSpatial(intent.mode))
+      is ShellIntent.SetEq -> session.apply(HeadsetCommand.SetEq(intent.bass, intent.mid, intent.treble))
+      is ShellIntent.SetMultipoint -> session.apply(HeadsetCommand.SetMultipoint(intent.enabled))
+      is ShellIntent.SetShortcut -> session.apply(HeadsetCommand.SetShortcut(intent.action))
+      is ShellIntent.SetPairedConnection ->
+        session.apply(
+          if (intent.connected) HeadsetCommand.ConnectPaired(intent.address)
+          else HeadsetCommand.DisconnectPaired(intent.address),
+        )
+      ShellIntent.EnterPairing -> session.apply(HeadsetCommand.EnterPairing)
+      ShellIntent.Play -> session.apply(HeadsetCommand.Transport(TransportAction.Play))
+      ShellIntent.Pause -> session.apply(HeadsetCommand.Transport(TransportAction.Pause))
+      ShellIntent.Next -> session.apply(HeadsetCommand.Transport(TransportAction.Next))
+      ShellIntent.Previous -> session.apply(HeadsetCommand.Transport(TransportAction.Previous))
       ShellIntent.Connect -> session.connect()
       ShellIntent.Disconnect -> session.disconnect()
       ShellIntent.Refresh -> session.refreshStatus()
@@ -46,7 +75,7 @@ class DefaultHeadsetControlShell(
         session.refreshBonded(triggerAutoConnect = intent.triggerAutoConnect)
       is ShellIntent.SelectDevice -> session.selectDevice(intent.address)
       is ShellIntent.SetAutoConnect -> session.setAutoConnect(intent.enabled)
-      is ShellIntent.SetBackgroundSession -> Unit
+      is ShellIntent.SetBackgroundSession -> onBackgroundSessionChanged(intent.enabled)
       is ShellIntent.OpenTile -> {
         sheetNav =
           SheetChrome(
@@ -79,6 +108,7 @@ class DefaultHeadsetControlShell(
 
   override fun close() {
     sourceRefreshJob?.cancel()
+    projectionJob.cancel()
   }
 
   private fun updateSourceRefresh() {
@@ -97,27 +127,37 @@ class DefaultHeadsetControlShell(
   }
 
   private fun republish() {
-    _model.update { project(session.state.value) }
+    _model.update { project(session.state.value, environment.value) }
   }
 
-  private fun project(state: HeadsetState): ShellModel {
-    val snap = state.snapshot
+  private fun project(state: HeadsetState, env: ShellEnvironment): ShellModel {
+    val snapshot = state.snapshot
+    val sources =
+      snapshot?.pairedDevices.orEmpty().map { device ->
+        SourceDeviceChrome(
+          address = device.mac,
+          name =
+            device.name.takeUnless { it.equals(device.mac, ignoreCase = true) }
+              ?: "Dispositivo Bluetooth",
+          connected = device.connected,
+        )
+      }
     val phase =
       when {
         !state.bluetoothEnabled -> ConnectionPhase.BluetoothOff
         state.connecting -> ConnectionPhase.Connecting
         state.connected -> ConnectionPhase.Connected
-        state.statusMessage.startsWith("Error") -> ConnectionPhase.Error
+        state.errorMessage != null -> ConnectionPhase.Error
         else -> ConnectionPhase.Idle
       }
     val nowPlaying =
       NowPlayingProjector.project(
-        activeSourceMac = snap?.activeSourceMac,
-        pairedDevices = snap?.pairedDevices.orEmpty(),
-        localTitle = null,
-        localArtist = null,
-        bmapTitle = snap?.track?.title,
-        bmapArtist = snap?.track?.artist,
+        activeSourceMac = snapshot?.activeSourceMac,
+        pairedDevices = sources,
+        localTitle = env.localTitle,
+        localArtist = env.localArtist,
+        bmapTitle = snapshot?.track?.title,
+        bmapArtist = snapshot?.track?.artist,
       )
     val tiles =
       ShellTileId.defaultTiles().map { tile ->
@@ -125,70 +165,92 @@ class DefaultHeadsetControlShell(
           ShellTileId.Modes ->
             tile.copy(
               badge =
-                snap?.modeName
-                  ?: "Personalizado".takeIf { snap != null && state.connected },
+                snapshot?.modeName
+                  ?: "Personalizado".takeIf { snapshot != null && state.connected },
             )
           ShellTileId.Noise ->
             tile.copy(
               badge =
-                when {
-                  snap?.ancOn == true -> "ANC · ${snap.cncLevel ?: "-"}"
-                  snap?.ancOn == false -> "Off"
-                  else -> null
+                when (snapshot?.ancOn) {
+                  true -> "ANC · ${snapshot.cncLevel ?: "-"}"
+                  false -> "Off"
+                  null -> null
                 },
             )
           ShellTileId.Immersive ->
-            tile.copy(badge = snap?.spatial?.let { SpatialModes.name(it) })
+            tile.copy(badge = snapshot?.spatial?.let(SpatialModes::name))
           ShellTileId.Eq ->
             tile.copy(
-              badge = snap?.eq?.let { "${it.bass} · ${it.mid} · ${it.treble}" },
+              badge = snapshot?.eq?.let { "${it.bass} · ${it.mid} · ${it.treble}" },
             )
           ShellTileId.Source ->
             tile.copy(
               badge =
                 nowPlaying?.displayLine()
-                  ?: snap?.pairedDevices
-                    ?.count { it.connected }
-                    ?.takeIf { it > 0 }
+                  ?: sources.count { it.connected }
+                    .takeIf { it > 0 }
                     ?.let { count -> "$count conectada${if (count == 1) "" else "s"}" },
             )
-          ShellTileId.Shortcut -> tile.copy(badge = snap?.shortcut?.actionName)
+          ShellTileId.Shortcut -> tile.copy(badge = snapshot?.shortcut?.actionName)
           ShellTileId.Calibration -> tile.copy(badge = "Próximamente")
         }
       }
+
     return ShellModel(
       connection =
         ConnectionChrome(
           phase = phase,
           bluetoothEnabled = state.bluetoothEnabled,
-          bonded = state.bonded,
+          bonded =
+            state.bonded.map {
+              BondedDeviceChrome(it.name, it.address, it.preferred)
+            },
           selectedAddress = state.selectedAddress,
+          selectedDeviceName =
+            state.bonded
+              .firstOrNull { it.address.equals(state.selectedAddress, ignoreCase = true) }
+              ?.name,
           autoConnect = state.autoConnect,
+          backgroundSession = env.backgroundSession,
+          companionReady = env.companionReady,
+          localMediaAccess = env.localMediaAccess,
+          transportPlaying = snapshot?.transportPlaying,
         ),
       product =
         ProductChrome(
-          name = snap?.name?.ifBlank { "Bose Headphones" } ?: "Bose Headphones",
-          firmware = snap?.firmware.orEmpty(),
-          batteryPercent = snap?.batteryPercent?.takeIf { it in 0..100 },
+          name = snapshot?.name ?: "Bose Headphones",
+          firmware = snapshot?.firmware.orEmpty(),
+          batteryPercent = snapshot?.batteryPercent?.takeIf { it in 0..100 },
         ),
       quick =
         QuickControlsChrome(
-          volumeLevel = snap?.volume?.level ?: 0,
-          volumeMax = snap?.volume?.max ?: 31,
-          modeIndex = snap?.modeIndex,
-          modeName = snap?.modeName,
-          ancOn = snap?.ancOn,
-          cncLevel = snap?.cncLevel,
-          spatial = snap?.spatial,
+          volumeLevel = snapshot?.volume?.level,
+          volumeMax = snapshot?.volume?.max,
+          modeIndex = snapshot?.modeIndex,
+          modeName = snapshot?.modeName,
+          ancOn = snapshot?.ancOn,
+          cncLevel = snapshot?.cncLevel,
+          spatial = snapshot?.spatial,
+          modeOptions = ModeNames.OPTIONS.map { ChoiceChrome(it.first, it.second) },
+          spatialOptions = SpatialModes.OPTIONS.map { ChoiceChrome(it.first, it.second) },
         ),
       full =
         FullControlsChrome(
-          windBlock = snap?.windBlock,
-          eq = snap?.eq,
-          multipoint = snap?.multipoint,
-          shortcut = snap?.shortcut,
-          pairedDevices = snap?.pairedDevices.orEmpty(),
-          activeSourceMac = snap?.activeSourceMac,
+          windBlock = snapshot?.windBlock,
+          eq = snapshot?.eq?.let { EqChrome(it.bass, it.mid, it.treble) },
+          multipoint = snapshot?.multipoint,
+          shortcut =
+            snapshot?.shortcut?.let { shortcut ->
+              ShortcutChrome(
+                action = shortcut.action,
+                actionName = shortcut.actionName,
+                options =
+                  shortcut.supportedActions
+                    .map { ChoiceChrome(it.first, it.second) },
+              )
+            },
+          pairedDevices = sources,
+          activeSourceMac = snapshot?.activeSourceMac,
         ),
       nowPlaying = nowPlaying,
       sheet = sheetNav,

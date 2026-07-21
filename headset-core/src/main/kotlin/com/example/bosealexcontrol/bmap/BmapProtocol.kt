@@ -31,6 +31,11 @@ object BmapProtocol {
   }
 
   fun parseAll(data: ByteArray): List<BmapPacket> {
+    return parseAvailable(data).packets
+  }
+
+  /** Parsea todas las tramas completas y conserva el sufijo parcial para el siguiente read. */
+  fun parseAvailable(data: ByteArray): BmapParseResult {
     val out = ArrayList<BmapPacket>()
     var pos = 0
     while (pos + 4 <= data.size) {
@@ -42,9 +47,14 @@ object BmapProtocol {
       out += BmapPacket(fblock, func, op, data.copyOfRange(pos + 4, pos + 4 + len))
       pos += 4 + len
     }
-    return out
+    return BmapParseResult(out, data.copyOfRange(pos, data.size))
   }
 }
+
+data class BmapParseResult(
+  val packets: List<BmapPacket>,
+  val remaining: ByteArray,
+)
 
 data class BmapPacket(
   val fblock: Int,
@@ -89,6 +99,11 @@ object WolverineAddrs {
   /** Transport AVRCP relay: play/pause/skip (`AudioControlValue`). */
   val AUDIO_CONTROL = 5 to 3
   /**
+   * Playback status: `AudioManagementStatus` (APK Bose Music).
+   * GET → `[status:u8][position:u16 BE]`.
+   */
+  val AUDIO_STATUS = 5 to 4
+  /**
    * Now playing: `AudioManagementNowPlaying` (APK Bose Music).
    * Request = START vacío; respuesta = PROCESSING + N×STATUS(`[attr][utf8…]`) + RESULT.
    */
@@ -122,6 +137,33 @@ object AudioControlValue {
   const val TRACK_BACK: Int = 0x04
 }
 
+/** Primer byte STATUS de `[5.4]` (`AudioStatusValue` en Bose Music). */
+object AudioStatusValue {
+  const val STOP: Int = 0x00
+  const val PLAY: Int = 0x01
+  const val PAUSE: Int = 0x02
+  const val FAST_FORWARD: Int = 0x03
+  const val REWIND: Int = 0x04
+}
+
+/** Estado de reproducción leído por GET `[5.4]`. */
+data class AudioPlaybackStatus(
+  val status: Int,
+  /** Posición de pista en unidades del firmware (u16 BE); informativo. */
+  val trackPosition: Int = 0,
+) {
+  val isPlaying: Boolean?
+    get() =
+      when (status) {
+        AudioStatusValue.PLAY,
+        AudioStatusValue.FAST_FORWARD,
+        AudioStatusValue.REWIND -> true
+        AudioStatusValue.STOP,
+        AudioStatusValue.PAUSE -> false
+        else -> null
+      }
+}
+
 /** Pista leída por BMAP si el firmware expone metadatos (puede ser null). */
 data class BmapTrackInfo(
   val title: String?,
@@ -137,11 +179,16 @@ data class AudioSettings(
   val windBlock: Boolean,
   val ancOn: Boolean,
 ) {
+  init {
+    require(cncLevel in 0..10) { "CNC level out of range" }
+    require(spatial in 0..2) { "spatial mode out of range" }
+  }
+
   fun toPayload(): ByteArray =
     byteArrayOf(
-      cncLevel.coerceIn(0, 10).toByte(),
+      cncLevel.toByte(),
       if (autoCnc) 1 else 0,
-      spatial.coerceIn(0, 2).toByte(),
+      spatial.toByte(),
       if (windBlock) 1 else 0,
       if (ancOn) 1 else 0,
     )
@@ -149,10 +196,13 @@ data class AudioSettings(
   companion object {
     fun fromPayload(payload: ByteArray): AudioSettings? {
       if (payload.size < 5) return null
+      val cnc = payload[0].toInt() and 0xFF
+      val spatial = payload[2].toInt() and 0xFF
+      if (cnc !in 0..10 || spatial !in 0..2) return null
       return AudioSettings(
-        cncLevel = payload[0].toInt() and 0xFF,
+        cncLevel = cnc,
         autoCnc = payload[1].toInt() != 0,
-        spatial = payload[2].toInt() and 0xFF,
+        spatial = spatial,
         windBlock = payload[3].toInt() != 0,
         ancOn = payload[4].toInt() != 0,
       )
@@ -161,11 +211,15 @@ data class AudioSettings(
 }
 
 data class EqBands(val bass: Int, val mid: Int, val treble: Int) {
+  init {
+    require(listOf(bass, mid, treble).all { it in -10..10 }) { "EQ band out of range" }
+  }
+
   companion object {
-    fun fromPayload(payload: ByteArray): EqBands {
-      var bass = 0
-      var mid = 0
-      var treble = 0
+    fun fromPayload(payload: ByteArray): EqBands? {
+      var bass: Int? = null
+      var mid: Int? = null
+      var treble: Int? = null
       var i = 0
       while (i + 3 < payload.size) {
         val cur = payload[i + 2].toInt()
@@ -177,7 +231,14 @@ data class EqBands(val bass: Int, val mid: Int, val treble: Int) {
         }
         i += 4
       }
-      return EqBands(bass, mid, treble)
+      return if (
+        bass != null && mid != null && treble != null &&
+          listOf(bass, mid, treble).all { it in -10..10 }
+      ) {
+        EqBands(bass, mid, treble)
+      } else {
+        null
+      }
     }
   }
 }
@@ -200,15 +261,21 @@ data class VolumeInfo(
   val level: Int,
   val max: Int,
   val muted: Boolean,
-)
+) {
+  init {
+    require(max > 0) { "volume max must be positive" }
+    require(level in 0..max) { "volume level out of range" }
+  }
+}
 
 data class DeviceSnapshot(
-  val name: String,
-  val firmware: String,
-  val batteryPercent: Int,
+  val name: String?,
+  val firmware: String?,
+  val batteryPercent: Int?,
   val modeIndex: Int?,
   val modeName: String?,
   val cncLevel: Int?,
+  val autoCnc: Boolean?,
   val ancOn: Boolean?,
   val windBlock: Boolean?,
   val spatial: Int?,
@@ -216,10 +283,12 @@ data class DeviceSnapshot(
   val volume: VolumeInfo? = null,
   val multipoint: Boolean? = null,
   val shortcut: ButtonMapping? = null,
-  val pairedDevices: List<PairedBtDevice> = emptyList(),
+  val pairedDevices: List<PairedBtDevice>? = null,
   val activeSourceMac: String? = null,
   /** Metadatos de pista vía BMAP si el sondeo encuentra texto; null si no hay Function ID útil. */
   val track: BmapTrackInfo? = null,
+  /** true/false desde GET `[5.4]`; null si aún no se ha leído. */
+  val transportPlaying: Boolean? = null,
 )
 
 object ModeNames {

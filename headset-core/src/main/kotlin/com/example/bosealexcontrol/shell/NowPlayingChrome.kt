@@ -1,7 +1,5 @@
 package com.example.bosealexcontrol.shell
 
-import com.example.bosealexcontrol.bmap.PairedBtDevice
-
 /** Metadatos de reproducción proyectados a la UI (no bytes BMAP). */
 data class NowPlayingChrome(
   val title: String? = null,
@@ -44,7 +42,7 @@ enum class NowPlayingOrigin {
 object NowPlayingProjector {
   fun project(
     activeSourceMac: String?,
-    pairedDevices: List<PairedBtDevice>,
+    pairedDevices: List<SourceDeviceChrome>,
     localTitle: String?,
     localArtist: String?,
     bmapTitle: String? = null,
@@ -52,7 +50,7 @@ object NowPlayingProjector {
   ): NowPlayingChrome? {
     val sourceLabel =
       pairedDevices
-        .firstOrNull { it.mac.equals(activeSourceMac, ignoreCase = true) }
+        .firstOrNull { it.address.equals(activeSourceMac, ignoreCase = true) }
         ?.name
         ?.takeIf { it.isNotBlank() }
     val bmapT = bmapTitle?.takeIf { it.isNotBlank() }

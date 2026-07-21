@@ -6,9 +6,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
-import com.example.bosealexcontrol.bmap.EqBands
 import com.example.bosealexcontrol.shell.ConnectionChrome
 import com.example.bosealexcontrol.shell.ConnectionPhase
+import com.example.bosealexcontrol.shell.EqChrome
 import com.example.bosealexcontrol.shell.FullControlsChrome
 import com.example.bosealexcontrol.shell.SheetAnchor
 import com.example.bosealexcontrol.shell.SheetChrome
@@ -76,7 +76,7 @@ class MainScreenTest {
           model =
             ShellModel(
               connection = ConnectionChrome(phase = ConnectionPhase.Connected),
-              full = FullControlsChrome(eq = EqBands(3, -2, 1)),
+              full = FullControlsChrome(eq = EqChrome(3, -2, 1)),
               sheet =
                 SheetChrome(
                   destination = SheetDestination.Equalizer,

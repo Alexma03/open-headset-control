@@ -32,16 +32,16 @@ class SppTransport(
     close()
     val errors = ArrayList<String>()
 
-    tryConnect("SDP SPP") {
+    tryConnect("SDP SPP", errors) {
       device.createRfcommSocketToServiceRecord(SPP_UUID)
     }?.let { return }
 
-    tryConnect("SDP SPP insecure") {
+    tryConnect("SDP SPP insecure", errors) {
       @Suppress("DEPRECATION")
       device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
     }?.let { return }
 
-    tryConnect("channel $RFCOMM_CHANNEL") {
+    tryConnect("channel $RFCOMM_CHANNEL", errors) {
       createReflectionSocket(device, RFCOMM_CHANNEL)
     }?.let { return }
 
@@ -51,7 +51,11 @@ class SppTransport(
   }
 
   @SuppressLint("MissingPermission")
-  private fun tryConnect(label: String, factory: () -> BluetoothSocket): Unit? {
+  private fun tryConnect(
+    label: String,
+    errors: MutableList<String>,
+    factory: () -> BluetoothSocket,
+  ): Unit? {
     var sock: BluetoothSocket? = null
     return try {
       try {
@@ -69,6 +73,7 @@ class SppTransport(
       Unit
     } catch (e: Exception) {
       Log.w(TAG, "Connect failed ($label): ${e.javaClass.simpleName}")
+      errors += "$label=${e.javaClass.simpleName}"
       try {
         sock?.close()
       } catch (_: Exception) {
@@ -77,52 +82,34 @@ class SppTransport(
     }
   }
 
-  override fun sendRecv(packet: ByteArray, drain: Boolean): ByteArray {
+  override fun write(bytes: ByteArray) {
     lock.withLock {
       val out = output ?: throw IOException("No conectado")
-      val inp = input ?: throw IOException("No conectado")
-      discardPending(inp)
-      out.write(packet)
+      out.write(bytes)
       out.flush()
-      Thread.sleep(200)
-      val buffer = ByteArray(4096)
-      val first = readWithDeadline(inp, buffer, readTimeoutMs)
-      if (first <= 0) throw IOException("Sin respuesta BMAP (timeout)")
-      var data = buffer.copyOf(first)
-      if (drain) {
-        val end = System.currentTimeMillis() + DRAIN_WINDOW_MS
-        while (System.currentTimeMillis() < end) {
-          val remaining = end - System.currentTimeMillis()
-          val n = readWithDeadline(inp, buffer, minOf(DRAIN_POLL_MS, remaining))
-          if (n > 0) data += buffer.copyOf(n)
-        }
-      }
-      return data
     }
   }
 
-  private fun discardPending(inp: InputStream) {
-    val buffer = ByteArray(4096)
-    while (inp.available() > 0) {
-      inp.read(buffer, 0, minOf(inp.available(), buffer.size))
+  override fun read(timeoutMs: Long): ByteArray {
+    lock.withLock {
+      val inp = input ?: throw IOException("No conectado")
+      val buffer = ByteArray(4096)
+      val effectiveTimeout = if (timeoutMs > 0L) minOf(timeoutMs, readTimeoutMs) else 0L
+      val read = readWithDeadline(inp, buffer, effectiveTimeout)
+      return if (read > 0) buffer.copyOf(read) else ByteArray(0)
     }
   }
 
   private fun readWithDeadline(inp: InputStream, buffer: ByteArray, timeoutMs: Long): Int {
-    val deadline = System.currentTimeMillis() + timeoutMs
-    while (System.currentTimeMillis() < deadline) {
+    val deadline = System.nanoTime() + timeoutMs * NANOS_PER_MILLI
+    do {
       val available = inp.available()
       if (available > 0) {
         return inp.read(buffer, 0, minOf(available, buffer.size))
       }
-      Thread.sleep(20)
-    }
-    // último intento bloqueante corto si el stream soporta
-    return try {
-      if (inp.available() > 0) inp.read(buffer) else -1
-    } catch (_: Exception) {
-      -1
-    }
+      if (timeoutMs <= 0L || System.nanoTime() >= deadline) return -1
+      Thread.sleep(READ_POLL_MS)
+    } while (true)
   }
 
   override fun close() {
@@ -147,8 +134,8 @@ class SppTransport(
     private const val TAG = "SppTransport"
     val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     const val RFCOMM_CHANNEL = 2
-    private const val DRAIN_WINDOW_MS = 2_000L
-    private const val DRAIN_POLL_MS = 200L
+    private const val READ_POLL_MS = 10L
+    private const val NANOS_PER_MILLI = 1_000_000L
 
     @SuppressLint("DiscouragedPrivateApi")
     private fun createReflectionSocket(device: BluetoothDevice, channel: Int): BluetoothSocket {

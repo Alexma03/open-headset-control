@@ -12,7 +12,8 @@
     <string name="notification_action_anc_off">ANC off</string>
     <string name="notification_action_mode">Modo</string>
     <string name="notification_action_prev">Anterior</string>
-    <string name="notification_action_play_pause">Play/Pausa</string>
+    <string name="notification_action_play">Play</string>
+    <string name="notification_action_pause">Pausa</string>
     <string name="notification_action_next">Siguiente</string>
     <string name="local_media_listener_label">Reproducción local (Open Headset Control)</string>
 </resources>

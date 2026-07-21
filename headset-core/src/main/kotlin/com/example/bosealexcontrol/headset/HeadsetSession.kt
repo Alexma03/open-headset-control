@@ -12,6 +12,8 @@ import java.io.IOException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,73 +30,110 @@ data class HeadsetState(
   val connecting: Boolean = false,
   val connected: Boolean = false,
   val statusMessage: String = "Preparando…",
+  val errorMessage: String? = null,
   val snapshot: DeviceSnapshot? = null,
   val busy: Boolean = false,
   val autoConnect: Boolean = true,
 )
 
+private class MutationPlan(
+  val key: String?,
+  val status: String,
+  val successStatus: String = "Estado confirmado por el auricular",
+  val settleBeforeConfirmMs: Long = 0L,
+  val reconnectOnFailure: Boolean = false,
+  val write: (BmapClient, DeviceSnapshot?) -> Unit,
+  val confirm: (BmapClient, DeviceSnapshot?) -> DeviceSnapshot?,
+  val optimistic: (DeviceSnapshot) -> DeviceSnapshot = { it },
+)
+
+private data class PendingMutation(
+  val id: Long,
+  val plan: MutationPlan,
+)
+
 /**
- * Deep module: sesión de cascos detrás de connect / disconnect / state / apply.
- * Phone, Wear y tray Windows son adapters finos de este seam.
+ * Deep module de sesion: posee transporte, estado, lifecycle y politica de mutaciones.
+ *
+ * La UI se actualiza optimistamente al recibir un comando. Toda operacion fisica queda serializada
+ * y cada write se confirma en segundo plano con la lectura minima correspondiente. Un fallo revierte
+ * al ultimo snapshot confirmado y conserva por encima cualquier mutacion posterior aun pendiente.
  */
 class HeadsetSession(
   private val directory: DeviceDirectory,
   private val settings: SessionSettings,
-  private val scope: CoroutineScope,
+  scope: CoroutineScope,
   private val io: CoroutineDispatcher = Dispatchers.IO,
   private val clientFactory: (ByteTransport) -> BmapClient = { BmapClient(it) },
 ) : AutoCloseable {
+  private val sessionJob = SupervisorJob()
+  private val sessionScope = CoroutineScope(scope.coroutineContext + sessionJob)
+  private val operationMutex = Mutex()
+  private val generationLock = Any()
+  private val pendingLock = Any()
+
   private var transport: ByteTransport? = null
   private var client: BmapClient? = null
+  private var generation = 0L
   private var autoConnectAttempted = false
-  private var sourceRefreshInFlight = false
-  private val mutationMutex = Mutex()
-  private val optimisticLock = Any()
-  private val optimisticCommands = mutableMapOf<String, HeadsetCommand>()
+  @Volatile private var sourceRefreshInFlight = false
+
+  private var confirmedSnapshot: DeviceSnapshot? = null
+  private var nextMutationId = 0L
+  private val pendingMutations = linkedMapOf<Long, PendingMutation>()
 
   private val _state = MutableStateFlow(HeadsetState(autoConnect = settings.autoConnect))
   val state: StateFlow<HeadsetState> = _state.asStateFlow()
 
   fun refreshBonded(triggerAutoConnect: Boolean = false) {
-    val enabled = directory.isBluetoothEnabled()
-    val devices =
-      directory.bondedDevices().map { device ->
-        device.copy(preferred = PreferredHeadset.isPreferred(device.name))
-      }
-    val saved = settings.lastAddress
-    val preferred =
-      devices.firstOrNull { it.address.equals(saved, ignoreCase = true) }?.address
-        ?: devices.firstOrNull { it.preferred }?.address
-        ?: devices.firstOrNull()?.address
+    sessionScope.launch {
+      var autoConnectAddress: String? = null
+      operationMutex.withLock {
+        val (enabled, devices) =
+          withContext(io) {
+            val bluetoothEnabled = directory.isBluetoothEnabled()
+            val bonded =
+              directory.bondedDevices().map { device ->
+                device.copy(preferred = PreferredHeadset.isPreferred(device.name))
+              }
+            bluetoothEnabled to bonded
+          }
+        val saved = settings.lastAddress
+        val preferred =
+          devices.firstOrNull { it.address.equals(saved, ignoreCase = true) }?.address
+            ?: devices.firstOrNull { it.preferred }?.address
+            ?: devices.firstOrNull()?.address
 
-    _state.update { current ->
-      val keepStatus = current.connected || current.connecting
-      current.copy(
-        bluetoothEnabled = enabled,
-        bonded = devices,
-        selectedAddress = current.selectedAddress ?: preferred,
-        autoConnect = settings.autoConnect,
-        statusMessage =
-          when {
-            keepStatus -> current.statusMessage
-            !enabled -> "Activa Bluetooth"
-            devices.isEmpty() -> "No hay dispositivos emparejados."
-            preferred != null -> "Listo · ${preferred.takeLast(8)}"
-            else -> "Listo para conectar"
-          },
-      )
-    }
+        _state.update { current ->
+          val keepStatus = current.connected || current.connecting
+          current.copy(
+            bluetoothEnabled = enabled,
+            bonded = devices,
+            selectedAddress = current.selectedAddress ?: preferred,
+            autoConnect = settings.autoConnect,
+            statusMessage =
+              when {
+                keepStatus -> current.statusMessage
+                !enabled -> "Activa Bluetooth"
+                devices.isEmpty() -> "No hay dispositivos emparejados."
+                else -> "Listo para conectar"
+              },
+            errorMessage = if (keepStatus) current.errorMessage else null,
+          )
+        }
 
-    if (
-      triggerAutoConnect &&
-        settings.autoConnect &&
-        preferred != null &&
-        !isLiveConnection(preferred)
-    ) {
-      if (!autoConnectAttempted) {
-        autoConnectAttempted = true
-        connect(preferred)
+        if (
+          triggerAutoConnect &&
+            settings.autoConnect &&
+            preferred != null &&
+            !isLiveConnection(preferred) &&
+            !autoConnectAttempted
+        ) {
+          autoConnectAttempted = true
+          autoConnectAddress = preferred
+        }
       }
+      autoConnectAddress?.let(::connect)
     }
   }
 
@@ -111,106 +150,166 @@ class HeadsetSession(
   fun connect(addressOverride: String? = null) {
     val address = addressOverride ?: _state.value.selectedAddress
     if (address.isNullOrBlank()) {
-      _state.update { it.copy(statusMessage = "Elige un dispositivo bonded") }
+      _state.update {
+        it.copy(statusMessage = "Elige un dispositivo bonded", errorMessage = null)
+      }
       return
     }
     if (isLiveConnection(address)) {
-      // Sesión SPP ya viva: no reabrir el transporte; refresca estado si hace falta.
       if (_state.value.snapshot == null) refreshStatus()
       return
     }
-    scope.launch {
-      _state.update {
-        it.copy(
-          connecting = true,
-          selectedAddress = address,
-          statusMessage = "Abriendo SPP/BMAP…",
-          busy = true,
-        )
-      }
-      try {
-        disconnectInternal()
-        val spp = directory.openTransport(address)
-        val bmap = clientFactory(spp)
-        withContext(io) { bmap.connect() }
-        transport = spp
-        client = bmap
-        settings.lastAddress = address
-        val snap = withContext(io) { bmap.snapshot() }
-        val track = withContext(io) { runCatching { bmap.fetchNowPlaying() }.getOrNull() }
+
+    val requestedGeneration = bumpGeneration()
+    sessionScope.launch {
+      operationMutex.withLock {
+        if (!isCurrentGeneration(requestedGeneration)) return@withLock
         _state.update {
           it.copy(
-            connecting = false,
-            connected = true,
-            busy = false,
-            snapshot = snap.copy(track = track),
-            statusMessage = "Conectado por BMAP/SPP",
+            connecting = true,
+            connected = false,
+            selectedAddress = address,
+            statusMessage = "Abriendo SPP/BMAP…",
+            errorMessage = null,
+            busy = true,
           )
         }
-      } catch (e: Exception) {
-        disconnectInternal()
-        _state.update {
-          it.copy(
-            connecting = false,
-            connected = false,
-            busy = false,
-            snapshot = null,
-            statusMessage = "Error: ${e.message ?: e.javaClass.simpleName}",
-          )
+
+        var openedTransport: ByteTransport? = null
+        var openedClient: BmapClient? = null
+        try {
+          withContext(io) { disconnectInternal() }
+          val result =
+            withContext(io) {
+              val newTransport = directory.openTransport(address)
+              openedTransport = newTransport
+              val newClient = clientFactory(newTransport)
+              openedClient = newClient
+              newClient.connect()
+              val snapshot = newClient.snapshot()
+              val track = runCatching { newClient.fetchNowPlaying() }.getOrNull()
+              Triple(newTransport, newClient, snapshot.copy(track = track))
+            }
+          if (!isCurrentGeneration(requestedGeneration)) {
+            withContext(io) { result.second.close() }
+            return@withLock
+          }
+
+          transport = result.first
+          client = result.second
+          settings.lastAddress = address
+          clearPendingAndConfirm(result.third)
+          autoConnectAttempted = true
+          _state.update {
+            it.copy(
+              connecting = false,
+              connected = true,
+              busy = false,
+              snapshot = result.third,
+              statusMessage = "Conectado por BMAP/SPP",
+              errorMessage = null,
+            )
+          }
+        } catch (error: Exception) {
+          withContext(io) {
+            runCatching { openedClient?.close() }
+            if (openedClient == null) runCatching { openedTransport?.close() }
+          }
+          if (!isCurrentGeneration(requestedGeneration)) return@withLock
+          withContext(io) { disconnectInternal() }
+          clearPendingAndConfirm(null)
+          autoConnectAttempted = false
+          publishConnectionError(error)
         }
       }
     }
   }
 
   fun disconnect() {
-    scope.launch {
-      disconnectInternal()
-      _state.update {
-        it.copy(connected = false, snapshot = null, statusMessage = "Desconectado", busy = false)
+    bumpGeneration()
+    sessionScope.launch {
+      operationMutex.withLock {
+        withContext(io) { disconnectInternal() }
+        clearPendingAndConfirm(null)
+        autoConnectAttempted = false
+        _state.update {
+          it.copy(
+            connecting = false,
+            connected = false,
+            snapshot = null,
+            statusMessage = "Desconectado",
+            errorMessage = null,
+            busy = false,
+          )
+        }
       }
     }
   }
 
-  fun refreshStatus() = withClient("Actualizando…") { it.snapshot() }
-
-  /** Sondeo anonimizado START `[5.6]` now playing (longitudes / operadores). */
-  fun probeNowPlayingSummary(): String? {
-    val bmap = client ?: return null
-    return runCatching { bmap.probeNowPlayingSummary() }.getOrNull()
+  fun refreshStatus() {
+    val requestedGeneration = currentGeneration()
+    sessionScope.launch {
+      operationMutex.withLock {
+        val bmap = currentClient(requestedGeneration) ?: return@withLock
+        _state.update {
+          it.copy(busy = true, statusMessage = "Actualizando…", errorMessage = null)
+        }
+        try {
+          val snapshot = withContext(io) { bmap.snapshot() }
+          if (!isCurrentGeneration(requestedGeneration)) return@withLock
+          publishConfirmed(snapshot, "Estado actualizado")
+        } catch (error: Exception) {
+          handleReadFailure(error)
+        }
+      }
+    }
   }
 
-  /** Relee pista BMAP (`START [5.6]`) y actualiza el snapshot. */
-  fun refreshTrack() {
-    val bmap = client ?: return
-    scope.launch {
-      val track = withContext(io) { runCatching { bmap.fetchNowPlaying() }.getOrNull() }
-      _state.update { state ->
-        val snap = state.snapshot ?: return@update state
-        state.copy(snapshot = snap.copy(track = track))
+  fun refreshTrack() = refreshPlayback()
+
+  fun refreshPlayback() {
+    val requestedGeneration = currentGeneration()
+    sessionScope.launch {
+      operationMutex.withLock {
+        val bmap = currentClient(requestedGeneration) ?: return@withLock
+        try {
+          val current = authoritativeSnapshot() ?: return@withLock
+          val refreshed =
+            withContext(io) {
+              val track = runCatching { bmap.fetchNowPlaying() }.getOrNull()
+              val playback = bmap.fetchAudioStatus()
+              current.copy(
+                track = track,
+                transportPlaying = playback?.isPlaying,
+              )
+            }
+          if (!isCurrentGeneration(requestedGeneration)) return@withLock
+          publishConfirmed(refreshed, _state.value.statusMessage)
+        } catch (error: Exception) {
+          publishRecoverableError("Error al actualizar reproducción", error)
+        }
       }
     }
   }
 
   /** Refresco ligero de multipunto/fuentes sin marcar la UI como busy. */
   fun refreshSources() {
-    val bmap = client ?: return
-    val current = _state.value.snapshot ?: return
     if (sourceRefreshInFlight) return
     sourceRefreshInFlight = true
-    scope.launch {
+    val requestedGeneration = currentGeneration()
+    sessionScope.launch {
       try {
-        val refreshed =
-          withContext(io) {
-            current.copy(
-              multipoint =
-                runCatching { bmap.multipointEnabled() }.getOrNull() ?: current.multipoint,
-              pairedDevices =
-                runCatching { bmap.pairedDevices() }.getOrDefault(current.pairedDevices),
-              activeSourceMac =
-                runCatching { bmap.activeSourceMac() }.getOrNull() ?: current.activeSourceMac,
-            )
+        operationMutex.withLock {
+          val bmap = currentClient(requestedGeneration) ?: return@withLock
+          val current = authoritativeSnapshot() ?: return@withLock
+          try {
+            val refreshed = withContext(io) { readSources(bmap, current, strict = false) }
+            if (!isCurrentGeneration(requestedGeneration)) return@withLock
+            publishConfirmed(refreshed, _state.value.statusMessage)
+          } catch (error: Exception) {
+            publishRecoverableError("Error al actualizar fuentes", error)
           }
-        _state.update { state -> state.copy(snapshot = refreshed) }
+        }
       } finally {
         sourceRefreshInFlight = false
       }
@@ -218,267 +317,483 @@ class HeadsetSession(
   }
 
   fun apply(command: HeadsetCommand) {
-    val optimisticKey = command.optimisticKey()
-    if (optimisticKey != null) {
-      synchronized(optimisticLock) { optimisticCommands[optimisticKey] = command }
-      _state.update { state -> state.copy(snapshot = state.snapshot?.applyOptimistically(command)) }
-    }
-    val isSourceMutation =
-      command is HeadsetCommand.SetMultipoint ||
-        command is HeadsetCommand.ConnectPaired ||
-        command is HeadsetCommand.DisconnectPaired
-    val settleBeforeRefreshMs = if (isSourceMutation) SOURCE_MUTATION_SETTLE_MS else 0L
-    val status =
-      when (command) {
-        is HeadsetCommand.SetMode -> "Cambiando modo…"
-        is HeadsetCommand.SetCnc -> "Ajustando CNC…"
-        is HeadsetCommand.SetAnc -> if (command.enabled) "ANC on…" else "ANC off…"
-        is HeadsetCommand.SetVolume -> "Volumen…"
-        is HeadsetCommand.SetWind -> "Wind…"
-        is HeadsetCommand.SetSpatial -> "Spatial…"
-        is HeadsetCommand.SetEq -> "EQ…"
-        is HeadsetCommand.SetMultipoint ->
-          if (command.enabled) "Multipoint on…" else "Multipoint off…"
-        is HeadsetCommand.SetShortcut -> "Shortcut…"
-        is HeadsetCommand.ConnectPaired -> "Conectando dispositivo…"
-        is HeadsetCommand.DisconnectPaired -> "Desconectando dispositivo…"
-        HeadsetCommand.EnterPairing -> "Modo emparejar…"
-        is HeadsetCommand.Transport ->
-          when (command.action) {
-            TransportAction.Play -> "Play…"
-            TransportAction.Pause -> "Pause…"
-            TransportAction.Next -> "Siguiente…"
-            TransportAction.Previous -> "Anterior…"
-          }
+    val plan = command.toPlan()
+    val pending =
+      synchronized(pendingLock) {
+        if (plan.key != null) {
+          val superseded = pendingMutations.values.filter { it.plan.key == plan.key }.map { it.id }
+          superseded.forEach(pendingMutations::remove)
+        }
+        val item = PendingMutation(++nextMutationId, plan)
+        pendingMutations[item.id] = item
+        item
       }
-    val isTransport = command is HeadsetCommand.Transport
-    mutate(
-      command = command,
-      status = status,
-      refreshAfter = command != HeadsetCommand.EnterPairing && !isTransport,
-      refreshSourcesStrictly = isSourceMutation,
-      reconnectOnFailure = isSourceMutation,
-      settleBeforeRefreshMs = settleBeforeRefreshMs,
-      successStatus =
-        when {
-          command == HeadsetCommand.EnterPairing -> "Modo emparejamiento activado"
-          settleBeforeRefreshMs > 0 -> "Estado confirmado por el auricular"
-          else -> "OK"
-        },
-    )
+    _state.update {
+      it.copy(
+        snapshot = projectedSnapshot(),
+        statusMessage = plan.status,
+        errorMessage = null,
+        busy = false,
+      )
+    }
+
+    val requestedGeneration = currentGeneration()
+    sessionScope.launch {
+      operationMutex.withLock {
+        if (!isPending(pending.id)) return@withLock
+        val bmap = currentClient(requestedGeneration)
+        if (bmap == null) {
+          failMutation(pending, IOException("No hay una sesion BMAP activa"))
+          return@withLock
+        }
+        val base = authoritativeSnapshot()
+        var writeCompleted = false
+        try {
+          withContext(io) { plan.write(bmap, base) }
+          writeCompleted = true
+          if (plan.settleBeforeConfirmMs > 0L) delay(plan.settleBeforeConfirmMs)
+          if (!isCurrentGeneration(requestedGeneration)) {
+            discardMutation(pending.id)
+            return@withLock
+          }
+          val confirmed = withContext(io) { plan.confirm(bmap, authoritativeSnapshot()) }
+          if (!isCurrentGeneration(requestedGeneration)) {
+            discardMutation(pending.id)
+            return@withLock
+          }
+          completeMutation(pending, confirmed)
+        } catch (error: Exception) {
+          if (!isCurrentGeneration(requestedGeneration)) {
+            discardMutation(pending.id)
+          } else {
+            val reconciled =
+              if (!writeCompleted) bestEffortConfirm(plan, bmap) else null
+            failMutation(pending, error, reconciled)
+          }
+        }
+      }
+    }
   }
 
-  private fun mutate(
-    command: HeadsetCommand,
-    status: String,
-    refreshAfter: Boolean = true,
-    refreshSourcesStrictly: Boolean = false,
-    reconnectOnFailure: Boolean = false,
-    settleBeforeRefreshMs: Long = 0,
-    successStatus: String = "OK",
-  ) {
-    val bmap = client ?: return
-    scope.launch {
-      _state.update { it.copy(statusMessage = status) }
-      try {
-        mutationMutex.withLock {
-          val key = command.optimisticKey()
-          // Ventana corta al estilo Bose CNC: colapsa taps rápidos al último valor.
-          if (key != null) {
-            kotlinx.coroutines.delay(COALESCE_MS)
-            val latest = synchronized(optimisticLock) { optimisticCommands[key] }
-            if (latest == null || latest != command) {
-              // Sustituido por un comando más reciente (u otro coroutine lo aplicará).
-              return@withLock
-            }
-          }
-
-          val known = _state.value.snapshot
-          withContext(io) { execute(bmap, command, known) }
-          if (settleBeforeRefreshMs > 0) kotlinx.coroutines.delay(settleBeforeRefreshMs)
-
-          val confirmed =
-            if (!refreshAfter) {
-              _state.value.snapshot
-            } else if (refreshSourcesStrictly) {
-              withContext(io) { readSourcesStrictly(bmap) }
-            } else {
-              // Como Bose: no re-inventariar el dispositivo; el snapshot ya refleja el write.
-              _state.value.snapshot
-            }
-          val pending =
-            synchronized(optimisticLock) {
-              if (key != null && optimisticCommands[key] == command) optimisticCommands.remove(key)
-              optimisticCommands.values.toList()
-            }
-          val reconciled =
-            pending.fold(confirmed) { snapshot, pendingCommand ->
-              snapshot?.applyOptimistically(pendingCommand)
-            }
-          _state.update { it.copy(snapshot = reconciled, statusMessage = successStatus) }
-        }
-      } catch (e: Exception) {
-        synchronized(optimisticLock) {
-          val key = command.optimisticKey()
-          if (key != null && optimisticCommands[key] == command) optimisticCommands.remove(key)
-        }
-        if (reconnectOnFailure) {
-          disconnectInternal()
-          _state.update {
-            it.copy(
-              connected = false,
-              busy = false,
-              statusMessage = "Transporte interrumpido; reconectando…",
+  private fun HeadsetCommand.toPlan(): MutationPlan =
+    when (this) {
+      is HeadsetCommand.SetMode ->
+        MutationPlan(
+          key = "mode",
+          status = "Cambiando modo…",
+          write = { client, _ -> client.setMode(index) },
+          confirm = { client, current ->
+            val confirmedIndex = client.currentModeIndex() ?: throw IOException("Modo no confirmado")
+            current.requireSnapshot().copy(
+              modeIndex = confirmedIndex,
+              modeName = ModeNames.name(confirmedIndex),
             )
-          }
-          kotlinx.coroutines.delay(RECONNECT_AFTER_MUTATION_MS)
-          connect()
-        } else {
-          _state.update { it.copy(busy = false, statusMessage = "Error: ${e.message}") }
-        }
-      }
+          },
+          optimistic = { it.copy(modeIndex = index, modeName = ModeNames.name(index)) },
+        )
+      is HeadsetCommand.SetCnc ->
+        audioSettingsPlan("Ajustando CNC…", "audio-settings:cnc", this)
+      is HeadsetCommand.SetAnc ->
+        audioSettingsPlan(
+          if (enabled) "ANC on…" else "ANC off…",
+          "audio-settings:anc",
+          this,
+        )
+      is HeadsetCommand.SetWind ->
+        audioSettingsPlan("Ajustando viento…", "audio-settings:wind", this)
+      is HeadsetCommand.SetSpatial ->
+        audioSettingsPlan("Ajustando audio espacial…", "audio-settings:spatial", this)
+      is HeadsetCommand.SetVolume ->
+        MutationPlan(
+          key = "volume",
+          status = "Ajustando volumen…",
+          write = { client, current -> client.setVolume(level, current?.volume) },
+          confirm = { client, current ->
+            val confirmed = client.volume() ?: throw IOException("Volumen no confirmado")
+            current.requireSnapshot().copy(volume = confirmed)
+          },
+          optimistic = { snapshot ->
+            snapshot.copy(
+              volume =
+                snapshot.volume?.let { volume ->
+                  if (level <= volume.max) volume.copy(level = level) else volume
+                },
+            )
+          },
+        )
+      is HeadsetCommand.SetEq ->
+        MutationPlan(
+          key = "eq",
+          status = "Aplicando EQ…",
+          write = { client, _ -> client.setEq(bass, mid, treble) },
+          confirm = { client, current ->
+            val confirmed = client.eq() ?: throw IOException("EQ no confirmado")
+            current.requireSnapshot().copy(eq = confirmed)
+          },
+          optimistic = {
+            it.copy(eq = EqBands(bass, mid, treble))
+          },
+        )
+      is HeadsetCommand.SetMultipoint ->
+        sourceMutationPlan(
+          key = "multipoint",
+          status = if (enabled) "Activando multipunto…" else "Desactivando multipunto…",
+          write = { client -> client.setMultipoint(enabled) },
+          optimistic = { it.copy(multipoint = enabled) },
+        )
+      is HeadsetCommand.SetShortcut ->
+        MutationPlan(
+          key = "shortcut",
+          status = "Actualizando acceso directo…",
+          write = { client, _ -> client.setShortcut(action) },
+          confirm = { client, current ->
+            val confirmed = client.shortcut() ?: throw IOException("Acceso directo no confirmado")
+            current.requireSnapshot().copy(shortcut = confirmed)
+          },
+          optimistic = { snapshot ->
+            snapshot.copy(
+              shortcut =
+                snapshot.shortcut?.copy(
+                  action = action,
+                  actionName = ShortcutActions.name(action),
+                ),
+            )
+          },
+        )
+      is HeadsetCommand.ConnectPaired ->
+        sourceMutationPlan(
+          key = "source:$mac",
+          status = "Conectando dispositivo…",
+          write = { client -> client.connectPairedDevice(mac) },
+          optimistic = { snapshot ->
+            snapshot.copy(
+              pairedDevices =
+                snapshot.pairedDevices?.map { device ->
+                  if (device.mac.equals(mac, true)) device.copy(connected = true) else device
+                },
+            )
+          },
+        )
+      is HeadsetCommand.DisconnectPaired ->
+        sourceMutationPlan(
+          key = "source:$mac",
+          status = "Desconectando dispositivo…",
+          write = { client -> client.disconnectPairedDevice(mac) },
+          optimistic = { snapshot ->
+            snapshot.copy(
+              pairedDevices =
+                snapshot.pairedDevices?.map { device ->
+                  if (device.mac.equals(mac, true)) device.copy(connected = false) else device
+                },
+            )
+          },
+        )
+      HeadsetCommand.EnterPairing ->
+        MutationPlan(
+          key = null,
+          status = "Activando modo emparejamiento…",
+          successStatus = "Modo emparejamiento activado",
+          write = { client, _ -> client.enterPairing() },
+          confirm = { _, current -> current },
+        )
+      is HeadsetCommand.Transport -> transportPlan(action)
     }
-  }
 
-  private fun execute(client: BmapClient, command: HeadsetCommand, known: DeviceSnapshot?) {
-    val audio = known.toAudioSettings()
-    when (command) {
-      is HeadsetCommand.SetMode -> client.setMode(command.index)
-      is HeadsetCommand.SetCnc -> client.setCnc(command.level, audio)
-      is HeadsetCommand.SetAnc -> client.setAnc(command.enabled, audio)
-      is HeadsetCommand.SetVolume -> client.setVolume(command.level, known?.volume)
-      is HeadsetCommand.SetWind -> client.setWind(command.enabled, audio)
-      is HeadsetCommand.SetSpatial -> client.setSpatial(command.mode, audio)
-      is HeadsetCommand.SetEq -> client.setEq(command.bass, command.mid, command.treble)
-      is HeadsetCommand.SetMultipoint -> client.setMultipoint(command.enabled)
-      is HeadsetCommand.SetShortcut -> client.setShortcut(command.action)
-      is HeadsetCommand.ConnectPaired -> client.connectPairedDevice(command.mac)
-      is HeadsetCommand.DisconnectPaired -> client.disconnectPairedDevice(command.mac)
-      HeadsetCommand.EnterPairing -> client.enterPairing()
-      is HeadsetCommand.Transport ->
+  private fun audioSettingsPlan(
+    status: String,
+    key: String,
+    command: HeadsetCommand,
+  ): MutationPlan =
+    MutationPlan(
+      key = key,
+      status = status,
+      write = { client, current ->
+        val known = current.toAudioSettings()
+        when (command) {
+          is HeadsetCommand.SetCnc -> client.setCnc(command.level, known)
+          is HeadsetCommand.SetAnc -> client.setAnc(command.enabled, known)
+          is HeadsetCommand.SetWind -> client.setWind(command.enabled, known)
+          is HeadsetCommand.SetSpatial -> client.setSpatial(command.mode, known)
+          else -> error("Comando de audio inesperado")
+        }
+      },
+      confirm = { client, current ->
+        val confirmed = client.audioSettings() ?: throw IOException("Audio settings no confirmado")
+        current.requireSnapshot().copy(
+          cncLevel = confirmed.cncLevel,
+          autoCnc = confirmed.autoCnc,
+          ancOn = confirmed.ancOn,
+          windBlock = confirmed.windBlock,
+          spatial = confirmed.spatial,
+        )
+      },
+      optimistic = { snapshot -> snapshot.applyAudioOptimistically(command) },
+    )
+
+  private fun sourceMutationPlan(
+    key: String,
+    status: String,
+    write: (BmapClient) -> Unit,
+    optimistic: (DeviceSnapshot) -> DeviceSnapshot,
+  ): MutationPlan =
+    MutationPlan(
+      key = key,
+      status = status,
+      settleBeforeConfirmMs = SOURCE_MUTATION_SETTLE_MS,
+      reconnectOnFailure = true,
+      write = { client, _ -> write(client) },
+      confirm = { client, current -> readSources(client, current.requireSnapshot(), strict = true) },
+      optimistic = optimistic,
+    )
+
+  private fun transportPlan(action: TransportAction): MutationPlan =
+    MutationPlan(
+      key = null,
+      status =
+        when (action) {
+          TransportAction.Play -> "Reproduciendo…"
+          TransportAction.Pause -> "Pausando…"
+          TransportAction.Next -> "Siguiente…"
+          TransportAction.Previous -> "Anterior…"
+        },
+      settleBeforeConfirmMs = PLAYBACK_CONFIRM_DELAY_MS,
+      write = { client, _ ->
         client.sendTransportControl(
-          when (command.action) {
+          when (action) {
             TransportAction.Play -> AudioControlValue.PLAY
             TransportAction.Pause -> AudioControlValue.PAUSE
             TransportAction.Next -> AudioControlValue.TRACK_FORWARD
             TransportAction.Previous -> AudioControlValue.TRACK_BACK
           },
         )
-    }
-  }
-
-  private fun DeviceSnapshot?.toAudioSettings(): AudioSettings? {
-    val snap = this ?: return null
-    if (snap.cncLevel == null && snap.ancOn == null && snap.windBlock == null && snap.spatial == null) {
-      return null
-    }
-    return AudioSettings(
-      cncLevel = snap.cncLevel ?: 5,
-      autoCnc = false,
-      spatial = snap.spatial ?: 0,
-      windBlock = snap.windBlock ?: false,
-      ancOn = snap.ancOn ?: true,
+      },
+      confirm = { client, current ->
+        val playback = client.fetchAudioStatus()
+          ?: throw IOException("Estado de reproduccion no confirmado")
+        val track =
+          if (action == TransportAction.Next || action == TransportAction.Previous) {
+            runCatching { client.fetchNowPlaying() }.getOrNull()
+          } else {
+            current?.track
+          }
+        current.requireSnapshot().copy(
+          transportPlaying = playback.isPlaying,
+          track = track,
+        )
+      },
+      optimistic = { snapshot ->
+        snapshot.copy(
+          transportPlaying =
+            when (action) {
+              TransportAction.Play -> true
+              TransportAction.Pause -> false
+              TransportAction.Next,
+              TransportAction.Previous -> snapshot.transportPlaying
+            },
+          track =
+            if (action == TransportAction.Next || action == TransportAction.Previous) null
+            else snapshot.track,
+        )
+      },
     )
+
+  private fun completeMutation(pending: PendingMutation, confirmed: DeviceSnapshot?) {
+    synchronized(pendingLock) {
+      if (!pendingMutations.containsKey(pending.id)) return
+      if (confirmed != null) confirmedSnapshot = confirmed
+      pendingMutations.remove(pending.id)
+    }
+    _state.update {
+      it.copy(
+        snapshot = projectedSnapshot(),
+        statusMessage = pending.plan.successStatus,
+        errorMessage = null,
+        connected = true,
+        busy = false,
+      )
+    }
   }
 
-  private fun HeadsetCommand.optimisticKey(): String? =
-    when (this) {
-      is HeadsetCommand.SetMode -> "mode"
-      is HeadsetCommand.SetCnc,
-      is HeadsetCommand.SetAnc,
-      is HeadsetCommand.SetWind,
-      is HeadsetCommand.SetSpatial -> "audio-settings"
-      is HeadsetCommand.SetVolume -> "volume"
-      is HeadsetCommand.SetEq -> "eq"
-      is HeadsetCommand.SetMultipoint -> "multipoint"
-      is HeadsetCommand.SetShortcut -> "shortcut"
-      is HeadsetCommand.ConnectPaired,
-      is HeadsetCommand.DisconnectPaired -> "source-connection"
-      HeadsetCommand.EnterPairing,
-      is HeadsetCommand.Transport -> null
+  private suspend fun failMutation(
+    pending: PendingMutation,
+    error: Exception,
+    reconciled: DeviceSnapshot? = null,
+  ) {
+    synchronized(pendingLock) {
+      if (reconciled != null) confirmedSnapshot = reconciled
+      pendingMutations.remove(pending.id)
+    }
+    val message = error.message ?: error.javaClass.simpleName
+    _state.update {
+      it.copy(
+        snapshot = projectedSnapshot(),
+        statusMessage = "Error: $message",
+        errorMessage = message,
+        busy = false,
+      )
+    }
+    if (pending.plan.reconnectOnFailure && reconciled == null) {
+      bumpGeneration()
+      withContext(io) { disconnectInternal() }
+      clearPendingAndConfirm(null)
+      _state.update {
+        it.copy(
+          connecting = false,
+          connected = false,
+          snapshot = null,
+          statusMessage = "Transporte interrumpido; reconectando…",
+          errorMessage = message,
+        )
+      }
+      sessionScope.launch {
+        delay(RECONNECT_AFTER_MUTATION_MS)
+        connect()
+      }
+    }
+  }
+
+  private suspend fun bestEffortConfirm(
+    plan: MutationPlan,
+    bmap: BmapClient,
+  ): DeviceSnapshot? =
+    try {
+      withContext(io) { plan.confirm(bmap, authoritativeSnapshot()) }
+    } catch (_: Exception) {
+      null
     }
 
-  private fun DeviceSnapshot.applyOptimistically(command: HeadsetCommand): DeviceSnapshot =
-    when (command) {
-      is HeadsetCommand.SetMode ->
-        copy(modeIndex = command.index, modeName = ModeNames.name(command.index))
-      is HeadsetCommand.SetCnc -> copy(cncLevel = command.level.coerceIn(0, 10))
-      is HeadsetCommand.SetAnc -> copy(ancOn = command.enabled)
-      is HeadsetCommand.SetVolume ->
-        copy(volume = volume?.copy(level = command.level.coerceIn(0, volume.max)))
-      is HeadsetCommand.SetWind -> copy(windBlock = command.enabled)
-      is HeadsetCommand.SetSpatial -> copy(spatial = command.mode.coerceIn(0, 2))
-      is HeadsetCommand.SetEq ->
-        copy(
-          eq =
-            EqBands(
-              command.bass.coerceIn(-10, 10),
-              command.mid.coerceIn(-10, 10),
-              command.treble.coerceIn(-10, 10),
-            ),
-        )
-      is HeadsetCommand.SetMultipoint -> copy(multipoint = command.enabled)
-      is HeadsetCommand.SetShortcut ->
-        copy(
-          shortcut =
-            shortcut?.copy(
-              action = command.action,
-              actionName = ShortcutActions.name(command.action),
-            ),
-        )
-      is HeadsetCommand.ConnectPaired ->
-        copy(
-          pairedDevices =
-            pairedDevices.map {
-              if (it.mac.equals(command.mac, true)) it.copy(connected = true) else it
-            },
-        )
-      is HeadsetCommand.DisconnectPaired ->
-        copy(
-          pairedDevices =
-            pairedDevices.map {
-              if (it.mac.equals(command.mac, true)) it.copy(connected = false) else it
-            },
-        )
-      HeadsetCommand.EnterPairing,
-      is HeadsetCommand.Transport -> this
-    }
-
-  private fun readSourcesStrictly(bmap: BmapClient): DeviceSnapshot {
-    val current = _state.value.snapshot ?: throw IOException("No hay estado previo del auricular")
+  private fun readSources(
+    bmap: BmapClient,
+    current: DeviceSnapshot,
+    strict: Boolean,
+  ): DeviceSnapshot {
     val devices = bmap.pairedDevices()
-    if (current.pairedDevices.isNotEmpty() && devices.isEmpty()) {
+    if (strict && current.pairedDevices.orEmpty().isNotEmpty() && devices.isEmpty()) {
       throw IOException("Lista de fuentes temporalmente no disponible")
     }
+    val multipoint = bmap.multipointEnabled()
+    if (strict && multipoint == null) throw IOException("Multipunto no confirmado")
     return current.copy(
-      multipoint = bmap.multipointEnabled(),
+      multipoint = multipoint,
       pairedDevices = devices,
       activeSourceMac = bmap.activeSourceMac(),
     )
   }
 
-  private fun withClient(status: String, block: (BmapClient) -> DeviceSnapshot) {
-    val bmap = client ?: return
-    scope.launch {
-      _state.update { it.copy(busy = true, statusMessage = status) }
-      try {
-        val snap = withContext(io) { block(bmap) }
-        _state.update {
-          it.copy(
-            busy = false,
-            snapshot = snap,
-            statusMessage = "Estado actualizado",
-            connected = true,
-          )
-        }
-      } catch (e: Exception) {
-        _state.update {
-          it.copy(busy = false, statusMessage = "Error al leer: ${e.message}", connected = false)
-        }
-        disconnectInternal()
+  private fun DeviceSnapshot?.toAudioSettings(): AudioSettings? {
+    val snapshot = this ?: return null
+    val cncLevel = snapshot.cncLevel ?: return null
+    val autoCnc = snapshot.autoCnc ?: return null
+    val spatial = snapshot.spatial ?: return null
+    val windBlock = snapshot.windBlock ?: return null
+    val ancOn = snapshot.ancOn ?: return null
+    return AudioSettings(
+      cncLevel = cncLevel,
+      autoCnc = autoCnc,
+      spatial = spatial,
+      windBlock = windBlock,
+      ancOn = ancOn,
+    )
+  }
+
+  private fun DeviceSnapshot.applyAudioOptimistically(command: HeadsetCommand): DeviceSnapshot =
+    when (command) {
+      is HeadsetCommand.SetCnc -> copy(cncLevel = command.level, autoCnc = false)
+      is HeadsetCommand.SetAnc -> copy(ancOn = command.enabled)
+      is HeadsetCommand.SetWind -> copy(windBlock = command.enabled)
+      is HeadsetCommand.SetSpatial -> copy(spatial = command.mode)
+      else -> this
+    }
+
+  private fun DeviceSnapshot?.requireSnapshot(): DeviceSnapshot =
+    this ?: throw IOException("No hay estado previo del auricular")
+
+  private fun projectedSnapshot(): DeviceSnapshot? =
+    synchronized(pendingLock) {
+      pendingMutations.values.fold(confirmedSnapshot) { snapshot, pending ->
+        snapshot?.let(pending.plan.optimistic)
       }
     }
+
+  private fun authoritativeSnapshot(): DeviceSnapshot? = synchronized(pendingLock) { confirmedSnapshot }
+
+  private fun isPending(id: Long): Boolean =
+    synchronized(pendingLock) { pendingMutations.containsKey(id) }
+
+  private fun discardMutation(id: Long) {
+    synchronized(pendingLock) { pendingMutations.remove(id) }
+    _state.update { it.copy(snapshot = projectedSnapshot()) }
   }
+
+  private fun clearPendingAndConfirm(snapshot: DeviceSnapshot?) {
+    synchronized(pendingLock) {
+      pendingMutations.clear()
+      confirmedSnapshot = snapshot
+    }
+  }
+
+  private fun publishConfirmed(snapshot: DeviceSnapshot, status: String) {
+    synchronized(pendingLock) { confirmedSnapshot = snapshot }
+    _state.update {
+      it.copy(
+        snapshot = projectedSnapshot(),
+        connected = true,
+        connecting = false,
+        busy = false,
+        statusMessage = status,
+        errorMessage = null,
+      )
+    }
+  }
+
+  private fun publishConnectionError(error: Exception) {
+    val message = error.message ?: error.javaClass.simpleName
+    _state.update {
+      it.copy(
+        connecting = false,
+        connected = false,
+        busy = false,
+        snapshot = null,
+        statusMessage = "Error: $message",
+        errorMessage = message,
+      )
+    }
+  }
+
+  private fun publishRecoverableError(prefix: String, error: Exception) {
+    val message = error.message ?: error.javaClass.simpleName
+    _state.update {
+      it.copy(
+        snapshot = projectedSnapshot(),
+        busy = false,
+        statusMessage = "$prefix: $message",
+        errorMessage = message,
+      )
+    }
+  }
+
+  private suspend fun handleReadFailure(error: Exception) {
+    withContext(io) { disconnectInternal() }
+    clearPendingAndConfirm(null)
+    val message = error.message ?: error.javaClass.simpleName
+    _state.update {
+      it.copy(
+        connecting = false,
+        connected = false,
+        busy = false,
+        snapshot = null,
+        statusMessage = "Error al leer: $message",
+        errorMessage = message,
+      )
+    }
+  }
+
+  private fun currentClient(expectedGeneration: Long): BmapClient? =
+    client?.takeIf {
+      isCurrentGeneration(expectedGeneration) &&
+        transport?.isConnected == true &&
+        _state.value.connected
+    }
 
   private fun isLiveConnection(address: String): Boolean {
     val current = _state.value
@@ -489,26 +804,34 @@ class HeadsetSession(
       current.selectedAddress.equals(address, ignoreCase = true)
   }
 
+  private fun bumpGeneration(): Long =
+    synchronized(generationLock) {
+      generation += 1
+      generation
+    }
+
+  private fun currentGeneration(): Long = synchronized(generationLock) { generation }
+
+  private fun isCurrentGeneration(expected: Long): Boolean =
+    synchronized(generationLock) { generation == expected }
+
   private fun disconnectInternal() {
-    try {
-      client?.close()
-    } catch (_: Exception) {
-    }
-    try {
-      transport?.close()
-    } catch (_: Exception) {
-    }
+    runCatching { client?.close() }
+    if (client == null) runCatching { transport?.close() }
     client = null
     transport = null
   }
 
   override fun close() {
+    bumpGeneration()
+    sessionJob.cancel()
     disconnectInternal()
+    clearPendingAndConfirm(null)
   }
 
   private companion object {
     const val RECONNECT_AFTER_MUTATION_MS = 1_500L
     const val SOURCE_MUTATION_SETTLE_MS = 1_200L
-    const val COALESCE_MS = 100L
+    const val PLAYBACK_CONFIRM_DELAY_MS = 250L
   }
 }

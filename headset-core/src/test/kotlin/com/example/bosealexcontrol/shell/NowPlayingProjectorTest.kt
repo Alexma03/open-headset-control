@@ -1,6 +1,5 @@
 package com.example.bosealexcontrol.shell
 
-import com.example.bosealexcontrol.bmap.PairedBtDevice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -8,8 +7,8 @@ import org.junit.Test
 class NowPlayingProjectorTest {
   private val devices =
     listOf(
-      PairedBtDevice(mac = "AA:BB:CC:DD:EE:01", name = "OnePlus", connected = true),
-      PairedBtDevice(mac = "AA:BB:CC:DD:EE:02", name = "MacBook", connected = true),
+      SourceDeviceChrome(address = "AA:BB:CC:DD:EE:01", name = "OnePlus", connected = true),
+      SourceDeviceChrome(address = "AA:BB:CC:DD:EE:02", name = "MacBook", connected = true),
     )
 
   @Test

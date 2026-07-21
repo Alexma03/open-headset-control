@@ -28,10 +28,6 @@ class HeadsetViewModel(application: Application) : AndroidViewModel(application)
     onChooser: (IntentSender) -> Unit,
     onFailure: (CharSequence?) -> Unit,
   ) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-      onFailure("Requiere Android 8+")
-      return
-    }
     val address = runtime.selectedAddress()
     if (address.isNullOrBlank()) {
       onFailure("Elige un dispositivo bonded")
@@ -41,7 +37,6 @@ class HeadsetViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun onCompanionAssociationResult(data: Intent?) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val address =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         data
@@ -65,6 +60,8 @@ class HeadsetViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun refreshLocalMediaAccess() = runtime.refreshLocalMediaAccess()
+
+  fun refreshPlayback() = runtime.refreshPlayback()
 
   fun localMediaAccessSettingsIntent() = runtime.localMediaAccessSettingsIntent()
 }

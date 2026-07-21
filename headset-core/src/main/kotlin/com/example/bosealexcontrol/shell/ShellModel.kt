@@ -1,10 +1,5 @@
 package com.example.bosealexcontrol.shell
 
-import com.example.bosealexcontrol.bmap.ButtonMapping
-import com.example.bosealexcontrol.bmap.EqBands
-import com.example.bosealexcontrol.bmap.PairedBtDevice
-import com.example.bosealexcontrol.headset.BondedDevice
-import com.example.bosealexcontrol.headset.HeadsetCommand
 import kotlinx.coroutines.flow.StateFlow
 
 /** Presentación phone (proyección futura Wear/tray). No es dominio BMAP. */
@@ -24,8 +19,9 @@ data class ShellModel(
 data class ConnectionChrome(
   val phase: ConnectionPhase = ConnectionPhase.Idle,
   val bluetoothEnabled: Boolean = false,
-  val bonded: List<BondedDevice> = emptyList(),
+  val bonded: List<BondedDeviceChrome> = emptyList(),
   val selectedAddress: String? = null,
+  val selectedDeviceName: String? = null,
   val autoConnect: Boolean = true,
   /** Mantener BMAP en FGS con card de controles en segundo plano. */
   val backgroundSession: Boolean = true,
@@ -33,8 +29,14 @@ data class ConnectionChrome(
   val companionReady: Boolean = false,
   /** Notification Listener concedido para leer MediaSession local. */
   val localMediaAccess: Boolean = false,
-  /** Último estado de transporte asumido (play/pause vía `[5.3]`). */
-  val transportPlaying: Boolean = true,
+  /** true si GET `[5.4]` / último comando indica reproducción activa. */
+  val transportPlaying: Boolean? = null,
+)
+
+data class BondedDeviceChrome(
+  val name: String,
+  val address: String,
+  val preferred: Boolean = false,
 )
 
 enum class ConnectionPhase {
@@ -54,22 +56,40 @@ data class ProductChrome(
 )
 
 data class QuickControlsChrome(
-  val volumeLevel: Int = 0,
-  val volumeMax: Int = 31,
+  val volumeLevel: Int? = null,
+  val volumeMax: Int? = null,
   val modeIndex: Int? = null,
   val modeName: String? = null,
   val ancOn: Boolean? = null,
   val cncLevel: Int? = null,
   val spatial: Int? = null,
+  val modeOptions: List<ChoiceChrome> = emptyList(),
+  val spatialOptions: List<ChoiceChrome> = emptyList(),
 )
 
 data class FullControlsChrome(
   val windBlock: Boolean? = null,
-  val eq: EqBands? = null,
+  val eq: EqChrome? = null,
   val multipoint: Boolean? = null,
-  val shortcut: ButtonMapping? = null,
-  val pairedDevices: List<PairedBtDevice> = emptyList(),
+  val shortcut: ShortcutChrome? = null,
+  val pairedDevices: List<SourceDeviceChrome> = emptyList(),
   val activeSourceMac: String? = null,
+)
+
+data class ChoiceChrome(val id: Int, val label: String)
+
+data class EqChrome(val bass: Int, val mid: Int, val treble: Int)
+
+data class ShortcutChrome(
+  val action: Int,
+  val actionName: String,
+  val options: List<ChoiceChrome>,
+)
+
+data class SourceDeviceChrome(
+  val address: String,
+  val name: String,
+  val connected: Boolean,
 )
 
 data class SheetChrome(
@@ -103,7 +123,7 @@ sealed class SheetDestination {
 sealed class ModalDestination {
   data object Pairing : ModalDestination()
 
-  data class DevicePicker(val devices: List<BondedDevice>) : ModalDestination()
+  data class DevicePicker(val devices: List<BondedDeviceChrome>) : ModalDestination()
 }
 
 data class ModalChrome(val destination: ModalDestination)
@@ -154,7 +174,27 @@ sealed class ShellIntent {
 
   data object DismissModal : ShellIntent()
 
-  data class Apply(val command: HeadsetCommand) : ShellIntent()
+  data class SetWind(val enabled: Boolean) : ShellIntent()
+
+  data class SetSpatial(val mode: Int) : ShellIntent()
+
+  data class SetEq(val bass: Int, val mid: Int, val treble: Int) : ShellIntent()
+
+  data class SetMultipoint(val enabled: Boolean) : ShellIntent()
+
+  data class SetShortcut(val action: Int) : ShellIntent()
+
+  data class SetPairedConnection(val address: String, val connected: Boolean) : ShellIntent()
+
+  data object EnterPairing : ShellIntent()
+
+  data object Play : ShellIntent()
+
+  data object Pause : ShellIntent()
+
+  data object Next : ShellIntent()
+
+  data object Previous : ShellIntent()
 
   data object Connect : ShellIntent()
 
