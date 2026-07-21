@@ -150,23 +150,23 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     if (resp.isError) throw IOException("No se pudo aplicar audio settings")
   }
 
-  fun setCnc(level: Int) {
-    val current = audioSettings() ?: AudioSettings(level, false, 0, false, true)
+  fun setCnc(level: Int, known: AudioSettings? = null) {
+    val current = known ?: audioSettings() ?: AudioSettings(level, false, 0, false, true)
     setAudioSettings(current.copy(cncLevel = level.coerceIn(0, 10), autoCnc = false))
   }
 
-  fun setAnc(enabled: Boolean) {
-    val current = audioSettings() ?: AudioSettings(5, false, 0, false, enabled)
+  fun setAnc(enabled: Boolean, known: AudioSettings? = null) {
+    val current = known ?: audioSettings() ?: AudioSettings(5, false, 0, false, enabled)
     setAudioSettings(current.copy(ancOn = enabled, autoCnc = false))
   }
 
-  fun setWind(enabled: Boolean) {
-    val current = audioSettings() ?: AudioSettings(5, false, 0, enabled, true)
+  fun setWind(enabled: Boolean, known: AudioSettings? = null) {
+    val current = known ?: audioSettings() ?: AudioSettings(5, false, 0, enabled, true)
     setAudioSettings(current.copy(windBlock = enabled, autoCnc = false))
   }
 
-  fun setSpatial(mode: Int) {
-    val current = audioSettings() ?: AudioSettings(5, false, mode, false, true)
+  fun setSpatial(mode: Int, known: AudioSettings? = null) {
+    val current = known ?: audioSettings() ?: AudioSettings(5, false, mode, false, true)
     setAudioSettings(current.copy(spatial = mode.coerceIn(0, 2), autoCnc = false))
   }
 
@@ -186,8 +186,8 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     if (resp.isError) throw IOException("Multipoint fallo")
   }
 
-  fun setVolume(level: Int) {
-    val info = runCatching { volume() }.getOrDefault(VolumeInfo(level, 31, false))
+  fun setVolume(level: Int, known: VolumeInfo? = null) {
+    val info = known ?: runCatching { volume() }.getOrDefault(VolumeInfo(level, 31, false))
     val v = level.coerceIn(0, info.max)
     val (fb, fn) = WolverineAddrs.VOLUME
     // Prefer SETGET with target volume byte
@@ -217,7 +217,7 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     val (fb, fn) = WolverineAddrs.CONNECT_DEVICE
     // DeviceManagement.Connect START: [0x00, MAC…]
     val payload = byteArrayOf(0x00) + macBytes
-    val resp = request(fb, fn, BmapProtocol.OP_START, payload)
+    val resp = request(fb, fn, BmapProtocol.OP_START, payload, drain = true)
     if (resp.isError) throw IOException("Connect dispositivo fallo")
   }
 
@@ -225,13 +225,21 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     val macBytes = macToBytes(mac) ?: throw IOException("MAC invalida")
     val (fb, fn) = WolverineAddrs.DISCONNECT_DEVICE
     // DeviceManagement.Disconnect START: payload = MAC (6 bytes)
-    val resp = request(fb, fn, BmapProtocol.OP_START, macBytes)
+    val resp = request(fb, fn, BmapProtocol.OP_START, macBytes, drain = true)
     if (resp.isError) throw IOException("Disconnect dispositivo fallo")
   }
 
   fun enterPairing() {
     val (fb, fn) = WolverineAddrs.PAIRING
-    val resp = request(fb, fn, BmapProtocol.OP_START, byteArrayOf(0x01))
+    val resp =
+      request(
+        fb,
+        fn,
+        BmapProtocol.OP_START,
+        byteArrayOf(0x01),
+        drain = true,
+        requireTerminal = true,
+      )
     if (resp.isError) throw IOException("Pairing mode fallo")
   }
 
@@ -354,6 +362,7 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     deviceId: Int = 0,
     portNum: Int = 0,
     drain: Boolean = false,
+    requireTerminal: Boolean = false,
   ): BmapPacket {
     val packet =
       BmapProtocol.packet(
@@ -367,10 +376,13 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     val raw = transport.sendRecv(packet, drain = drain)
     val parsed = BmapProtocol.parseAll(raw)
     if (parsed.isEmpty()) throw IOException("Respuesta BMAP vacia/truncada")
-    val matched = parsed.filter { it.fblock == fblock && it.func == func }
+    val matching = parsed.filter { it.fblock == fblock && it.func == func }
+    if (matching.isEmpty()) throw IOException("Respuesta BMAP no correlacionada")
     // Prefer RESULT/STATUS/ERROR over PROCESSING when several frames arrive.
-    return matched.firstOrNull { it.operator != BmapProtocol.OP_PROCESSING }
-      ?: matched.firstOrNull()
-      ?: parsed.first()
+    val terminal = matching.lastOrNull { it.operator != BmapProtocol.OP_PROCESSING }
+    if (requireTerminal && terminal == null) {
+      throw IOException("Operacion BMAP sin resultado final")
+    }
+    return terminal ?: matching.last()
   }
 }
