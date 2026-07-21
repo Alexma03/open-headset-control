@@ -161,7 +161,8 @@ class HeadsetSession(
         is HeadsetCommand.SetMultipoint ->
           if (command.enabled) "Multipoint on…" else "Multipoint off…"
         is HeadsetCommand.SetShortcut -> "Shortcut…"
-        is HeadsetCommand.RouteTo -> "Cambiando fuente…"
+        is HeadsetCommand.ConnectPaired -> "Conectando dispositivo…"
+        is HeadsetCommand.DisconnectPaired -> "Desconectando dispositivo…"
         HeadsetCommand.EnterPairing -> "Modo emparejar…"
       }
     mutate(status) { client ->
@@ -175,7 +176,8 @@ class HeadsetSession(
         is HeadsetCommand.SetEq -> client.setEq(command.bass, command.mid, command.treble)
         is HeadsetCommand.SetMultipoint -> client.setMultipoint(command.enabled)
         is HeadsetCommand.SetShortcut -> client.setShortcut(command.action)
-        is HeadsetCommand.RouteTo -> client.routeTo(command.mac)
+        is HeadsetCommand.ConnectPaired -> client.connectPairedDevice(command.mac)
+        is HeadsetCommand.DisconnectPaired -> client.disconnectPairedDevice(command.mac)
         HeadsetCommand.EnterPairing -> client.enterPairing()
       }
     }

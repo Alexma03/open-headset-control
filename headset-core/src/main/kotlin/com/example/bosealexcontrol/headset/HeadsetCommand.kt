@@ -22,7 +22,11 @@ sealed class HeadsetCommand {
 
   data class SetShortcut(val action: Int) : HeadsetCommand()
 
-  data class RouteTo(val mac: String) : HeadsetCommand()
+  /** Conecta un dispositivo bonded ya conocido vía DeviceManagement.Connect. */
+  data class ConnectPaired(val mac: String) : HeadsetCommand()
+
+  /** Desconecta un dispositivo bonded vía DeviceManagement.Disconnect. */
+  data class DisconnectPaired(val mac: String) : HeadsetCommand()
 
   data object EnterPairing : HeadsetCommand()
 }

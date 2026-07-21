@@ -212,12 +212,21 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     if (resp.isError) throw IOException("Shortcut fallo")
   }
 
-  fun routeTo(mac: String) {
+  fun connectPairedDevice(mac: String) {
     val macBytes = macToBytes(mac) ?: throw IOException("MAC invalida")
-    val (fb, fn) = WolverineAddrs.ROUTING
-    val payload = byteArrayOf(0x82.toByte()) + macBytes
+    val (fb, fn) = WolverineAddrs.CONNECT_DEVICE
+    // DeviceManagement.Connect START: [0x00, MAC…]
+    val payload = byteArrayOf(0x00) + macBytes
     val resp = request(fb, fn, BmapProtocol.OP_START, payload)
-    if (resp.isError) throw IOException("Routing fallo")
+    if (resp.isError) throw IOException("Connect dispositivo fallo")
+  }
+
+  fun disconnectPairedDevice(mac: String) {
+    val macBytes = macToBytes(mac) ?: throw IOException("MAC invalida")
+    val (fb, fn) = WolverineAddrs.DISCONNECT_DEVICE
+    // DeviceManagement.Disconnect START: payload = MAC (6 bytes)
+    val resp = request(fb, fn, BmapProtocol.OP_START, macBytes)
+    if (resp.isError) throw IOException("Disconnect dispositivo fallo")
   }
 
   fun enterPairing() {
@@ -342,11 +351,26 @@ class BmapClient(private val transport: ByteTransport) : AutoCloseable {
     func: Int,
     operator: Int,
     payload: ByteArray = ByteArray(0),
+    deviceId: Int = 0,
+    portNum: Int = 0,
+    drain: Boolean = false,
   ): BmapPacket {
-    val packet = BmapProtocol.packet(fblock, func, operator, payload)
-    val raw = transport.sendRecv(packet)
+    val packet =
+      BmapProtocol.packet(
+        fblock = fblock,
+        func = func,
+        operator = operator,
+        payload = payload,
+        deviceId = deviceId,
+        portNum = portNum,
+      )
+    val raw = transport.sendRecv(packet, drain = drain)
     val parsed = BmapProtocol.parseAll(raw)
     if (parsed.isEmpty()) throw IOException("Respuesta BMAP vacia/truncada")
-    return parsed.firstOrNull { it.fblock == fblock && it.func == func } ?: parsed.first()
+    val matched = parsed.filter { it.fblock == fblock && it.func == func }
+    // Prefer RESULT/STATUS/ERROR over PROCESSING when several frames arrive.
+    return matched.firstOrNull { it.operator != BmapProtocol.OP_PROCESSING }
+      ?: matched.firstOrNull()
+      ?: parsed.first()
   }
 }

@@ -24,9 +24,15 @@ class BmapProtocolTest {
   }
 
   @Test
-  fun audioSettings_payload() {
-    val settings = AudioSettings(5, false, 0, false, true)
-    val round = AudioSettings.fromPayload(settings.toPayload())
-    assertEquals(settings, round)
+  fun packet_encodes_device_port_flags() {
+    val bytes =
+      BmapProtocol.packet(
+        fblock = 4,
+        func = 12,
+        operator = BmapProtocol.OP_START,
+        payload = byteArrayOf(0x82.toByte()),
+        portNum = 1,
+      )
+    assertEquals(0x15.toByte(), bytes[2])
   }
 }

@@ -55,4 +55,32 @@ class BmapClientTest {
     assertEquals(1, snapshot.pairedDevices.size)
     assertTrue(snapshot.pairedDevices.single().connected)
   }
+
+  @Test
+  fun paired_device_connect_and_disconnect_use_distinct_payloads() {
+    val mac = "AA:BB:CC:DD:EE:FF"
+    val macBytes = byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte(), 0xEE.toByte(), 0xFF.toByte())
+    val transport = FakeByteTransport()
+    val client = BmapClient(transport)
+    client.connect()
+
+    client.connectPairedDevice(mac)
+    client.disconnectPairedDevice(mac)
+
+    assertEquals(2, transport.sent.size)
+
+    val connect = transport.sent[0]
+    assertEquals(WolverineAddrs.CONNECT_DEVICE.first.toByte(), connect[0])
+    assertEquals(WolverineAddrs.CONNECT_DEVICE.second.toByte(), connect[1])
+    assertEquals(BmapProtocol.OP_START.toByte(), connect[2])
+    assertEquals(7.toByte(), connect[3])
+    assertTrue(connect.copyOfRange(4, 11).contentEquals(byteArrayOf(0x00) + macBytes))
+
+    val disconnect = transport.sent[1]
+    assertEquals(WolverineAddrs.DISCONNECT_DEVICE.first.toByte(), disconnect[0])
+    assertEquals(WolverineAddrs.DISCONNECT_DEVICE.second.toByte(), disconnect[1])
+    assertEquals(BmapProtocol.OP_START.toByte(), disconnect[2])
+    assertEquals(6.toByte(), disconnect[3])
+    assertTrue(disconnect.copyOfRange(4, 10).contentEquals(macBytes))
+  }
 }

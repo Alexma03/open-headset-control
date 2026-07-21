@@ -14,7 +14,7 @@ El objetivo de la primera versión es controlar localmente Bose QuietComfort Ult
 | Modo y ajustes ANC/CNC/viento/espacial | Sí | Lectura | Lectura | Escrituras requieren matriz de firmware más amplia. |
 | Volumen | Sí | Lectura | Lectura | Escritura usa SETGET y fallback SET. |
 | EQ | Sí | Lectura/parsing | Lectura | Escritura por banda requiere más validación física. |
-| Multipoint y fuente activa | Sí | Lectura/parsing | Parcial | Routing puede interrumpir conexiones; probar manualmente. |
+| Multipoint y fuente activa | Sí | Lectura/parsing + Connect/Disconnect | Sí (connect) | Switch = connect/disconnect. Fuente activa solo lectura (`[5.1]`). Routing no cambia audio audible en HW; retirado de la UI. |
 | Shortcut | Sí | Lectura/parsing | Parcial | Acciones dependen de capacidades informadas. |
 | Entrada en pairing | Sí | No | No publicada como validada | Operación sensible. |
 | Autoconexión y dispositivo recordado | Sí | No | Sí | Preferencias locales. |

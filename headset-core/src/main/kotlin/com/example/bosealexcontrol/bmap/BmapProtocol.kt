@@ -11,12 +11,21 @@ object BmapProtocol {
   const val OP_RESULT = 6
   const val OP_PROCESSING = 7
 
-  fun packet(fblock: Int, func: Int, operator: Int, payload: ByteArray = ByteArray(0)): ByteArray {
+  fun packet(
+    fblock: Int,
+    func: Int,
+    operator: Int,
+    payload: ByteArray = ByteArray(0),
+    deviceId: Int = 0,
+    portNum: Int = 0,
+  ): ByteArray {
     require(payload.size <= 255) { "payload too large" }
+    // flags = (deviceId << 6) | (portNum << 4) | operator
+    val flags = (operator and 0x0F) or ((deviceId and 0x03) shl 6) or ((portNum and 0x03) shl 4)
     return byteArrayOf(
       fblock.toByte(),
       func.toByte(),
-      (operator and 0x0F).toByte(),
+      flags.toByte(),
       payload.size.toByte(),
     ) + payload
   }
@@ -71,9 +80,10 @@ object WolverineAddrs {
   val BUTTONS = 1 to 9
   val MULTIPOINT = 1 to 10
   val BATTERY = 2 to 2
+  val CONNECT_DEVICE = 4 to 1
+  val DISCONNECT_DEVICE = 4 to 2
   val LIST_DEVICES = 4 to 4
   val DEVICE_INFO = 4 to 5
-  val ROUTING = 4 to 12
   val PAIRING = 4 to 8
   val SOURCE = 5 to 1
   val VOLUME = 5 to 5

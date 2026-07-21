@@ -43,7 +43,16 @@ Las operaciones actuales cubren:
 - Identidad, firmware y batería.
 - Modo y ajustes de audio.
 - EQ, volumen, multipoint y shortcut.
-- Lista de dispositivos, fuente activa, routing y modo pairing.
+- Lista de dispositivos, connect/disconnect de emparejados, lectura de fuente activa y modo pairing.
+
+DeviceManagement mutaciones expuestas:
+
+| Función | Operador | Payload |
+| --- | --- | --- |
+| Connect `[4.1]` | START | `0x00` + MAC (6) |
+| Disconnect `[4.2]` | START | MAC (6) |
+
+`[5.1]` Source es GET de solo lectura (MAC activa). Routing `[4.12]` existe en el protocolo Bose pero en QC Ultra 2nd Gen no cambia el audio A2DP audible entre dos fuentes ya conectadas; la app no lo expone.
 
 Los payloads se validan o limitan antes de serializar: CNC `0..10`, espacial `0..2`, EQ `-10..10` y volumen según el máximo informado.
 

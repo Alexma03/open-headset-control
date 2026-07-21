@@ -657,15 +657,17 @@ private fun EqPanel(model: ShellModel, onIntent: (ShellIntent) -> Unit, disabled
 
 @Composable
 private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
+  val connected = model.connection.phase == ConnectionPhase.Connected
+  val canMutate = !model.busy && connected
   SheetHeading(
     title = "Fuente y multipunto",
-    description = "Consulta las fuentes enlazadas y actualiza el estado de conexión.",
+    description = "Activa o desactiva fuentes enlazadas. La fuente activa es solo informativa.",
   )
   SettingSwitchRow(
     title = "Multipunto",
     subtitle = "Permite mantener dos fuentes conectadas",
     checked = model.full.multipoint == true,
-    enabled = !model.busy && model.connection.phase == ConnectionPhase.Connected,
+    enabled = canMutate,
     onCheckedChange = { onIntent(ShellIntent.Apply(HeadsetCommand.SetMultipoint(it))) },
   )
   if (model.full.pairedDevices.isNotEmpty()) {
@@ -677,29 +679,36 @@ private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
           if (isActive) MaterialTheme.colorScheme.primaryContainer
           else MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(18.dp),
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .clickable(
-              enabled = !model.busy && !isActive,
-              onClick = { onIntent(ShellIntent.Apply(HeadsetCommand.RouteTo(device.mac))) },
-            ),
+        modifier = Modifier.fillMaxWidth(),
       ) {
         Row(
           modifier = Modifier.padding(16.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Icon(Icons.Outlined.Devices, contentDescription = null)
-          Spacer(Modifier.width(12.dp))
+          Spacer(modifier = Modifier.width(12.dp))
           Column(modifier = Modifier.weight(1f)) {
             Text(device.name, style = MaterialTheme.typography.titleMedium)
             Text(
-              if (isActive || device.connected) "Conectada" else device.mac,
+              when {
+                isActive -> "Fuente activa"
+                device.connected -> "Conectada"
+                else -> "Guardada"
+              },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-          if (!isActive) Icon(Icons.Outlined.ChevronRight, contentDescription = null)
+          Switch(
+            checked = device.connected,
+            enabled = canMutate,
+            onCheckedChange = { enable ->
+              val command =
+                if (enable) HeadsetCommand.ConnectPaired(device.mac)
+                else HeadsetCommand.DisconnectPaired(device.mac)
+              onIntent(ShellIntent.Apply(command))
+            },
+          )
         }
       }
     }
@@ -714,7 +723,7 @@ private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Icon(Icons.Outlined.Devices, contentDescription = null)
-      Spacer(Modifier.width(12.dp))
+      Spacer(modifier = Modifier.width(12.dp))
       Column(modifier = Modifier.weight(1f)) {
         Text("Auriculares actuales", style = MaterialTheme.typography.titleMedium)
         Text(
@@ -728,7 +737,7 @@ private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
   Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
     TextButton(onClick = { onIntent(ShellIntent.Refresh) }, enabled = !model.busy) {
       Icon(Icons.Outlined.Refresh, contentDescription = null)
-      Spacer(Modifier.width(6.dp))
+      Spacer(modifier = Modifier.width(6.dp))
       Text("Actualizar")
     }
     TextButton(
@@ -736,7 +745,7 @@ private fun SourcePanel(model: ShellModel, onIntent: (ShellIntent) -> Unit) {
         onIntent(ShellIntent.CollapseSheet)
         onIntent(ShellIntent.OpenModal(ModalDestination.Pairing))
       },
-      enabled = model.connection.phase == ConnectionPhase.Connected,
+      enabled = connected,
     ) {
       Text("Emparejar otro")
     }
