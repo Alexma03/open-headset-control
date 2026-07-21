@@ -82,5 +82,66 @@ class BmapClientTest {
     assertEquals(BmapProtocol.OP_START.toByte(), disconnect[2])
     assertEquals(6.toByte(), disconnect[3])
     assertTrue(disconnect.copyOfRange(4, 10).contentEquals(macBytes))
+    assertEquals(listOf(true, true), transport.drainRequests)
+  }
+
+  @Test
+  fun pairing_waits_for_terminal_result_and_surfaces_its_error() {
+    val transport =
+      FakeByteTransport { request ->
+        val fb = request[0].toInt() and 0xFF
+        val fn = request[1].toInt() and 0xFF
+        BmapProtocol.packet(fb, fn, BmapProtocol.OP_PROCESSING) +
+          BmapProtocol.packet(fb, fn, BmapProtocol.OP_ERROR, byteArrayOf(0x01))
+      }
+    val client = BmapClient(transport)
+    client.connect()
+
+    val error =
+      runCatching { client.enterPairing() }.exceptionOrNull()
+        ?: error("Expected pairing to fail")
+
+    assertTrue(error.message!!.contains("Pairing"))
+    assertTrue(transport.drainRequests.single())
+  }
+
+  @Test
+  fun mutation_rejects_an_unrelated_notification_as_its_response() {
+    val transport =
+      FakeByteTransport { _ ->
+        BmapProtocol.packet(
+          WolverineAddrs.BATTERY.first,
+          WolverineAddrs.BATTERY.second,
+          BmapProtocol.OP_STATUS,
+          byteArrayOf(50),
+        )
+      }
+    val client = BmapClient(transport)
+    client.connect()
+
+    val error =
+      runCatching { client.setMultipoint(true) }.exceptionOrNull()
+        ?: error("Expected unrelated notification to be rejected")
+
+    assertTrue(error.message!!.contains("no correlacionada"))
+  }
+
+  @Test
+  fun source_connection_commands_accept_processing_then_status() {
+    val mac = "AA:BB:CC:DD:EE:FF"
+    val transport =
+      FakeByteTransport { request ->
+        val fb = request[0].toInt() and 0xFF
+        val fn = request[1].toInt() and 0xFF
+        BmapProtocol.packet(fb, fn, BmapProtocol.OP_PROCESSING) +
+          BmapProtocol.packet(fb, fn, BmapProtocol.OP_STATUS)
+      }
+    val client = BmapClient(transport)
+    client.connect()
+
+    client.connectPairedDevice(mac)
+    client.disconnectPairedDevice(mac)
+
+    assertEquals(listOf(true, true), transport.drainRequests)
   }
 }

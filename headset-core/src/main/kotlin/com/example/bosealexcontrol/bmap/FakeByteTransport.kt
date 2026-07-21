@@ -10,6 +10,7 @@ class FakeByteTransport(
 ) : ByteTransport {
   private var open = false
   val sent = mutableListOf<ByteArray>()
+  val drainRequests = mutableListOf<Boolean>()
 
   override val isConnected: Boolean
     get() = open
@@ -21,6 +22,7 @@ class FakeByteTransport(
   override fun sendRecv(packet: ByteArray, drain: Boolean): ByteArray {
     check(open) { "No conectado" }
     sent += packet.copyOf()
+    drainRequests += drain
     return handler(packet)
   }
 

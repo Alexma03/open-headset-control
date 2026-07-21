@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Última revisión: 2026-07-20.
+Última revisión: 2026-07-21.
 
 ## Alcance actual
 
@@ -9,20 +9,22 @@ El objetivo de la primera versión es controlar localmente Bose QuietComfort Ult
 | Área | Implementado | Prueba automática | Hardware | Notas |
 | --- | :---: | :---: | :---: | --- |
 | Enumeración de dispositivos bonded | Sí | Parcial | Sí | No realiza discovery BLE. |
-| Conexión RFCOMM/SPP y BMAP | Sí | Adapter falso | Sí | Fallback SDP seguro/inseguro y canal 2. |
+| Conexión RFCOMM/SPP y BMAP | Sí | Adapter falso | Sí | Fallback SDP seguro/inseguro y canal 2. Drain largo + discardPending en rama experimental. |
 | Nombre, firmware y batería | Sí | Sí | Sí | Lectura incluida en snapshot. |
 | Modo y ajustes ANC/CNC/viento/espacial | Sí | Lectura | Lectura | Escrituras requieren matriz de firmware más amplia. |
-| Volumen | Sí | Lectura | Lectura | Escritura usa SETGET y fallback SET. |
+| Volumen | Sí | Lectura | Lectura | Escritura usa SETGET y fallback SET. Mutación optimista en rama experimental (JVM). |
 | EQ | Sí | Lectura/parsing | Lectura | Escritura por banda requiere más validación física. |
-| Multipoint y fuente activa | Sí | Lectura/parsing + Connect/Disconnect | Sí (connect) | Switch = connect/disconnect. Fuente activa solo lectura (`[5.1]`). Routing no cambia audio audible en HW; retirado de la UI. |
+| Multipoint y fuente activa | Sí | Lectura/parsing + Connect/Disconnect | Sí (connect) | Switch = connect/disconnect. Fuente activa solo lectura (`[5.1]`). Routing no cambia audio audible en HW; retirado de la UI. Settle/reconnect + auto-refresh de fuentes en rama experimental. |
 | Shortcut | Sí | Lectura/parsing | Parcial | Acciones dependen de capacidades informadas. |
-| Entrada en pairing | Sí | No | No publicada como validada | Operación sensible. |
+| Entrada en pairing | Sí | Sí (correlación) | No publicada como validada | Operación sensible; espera RESULT/ERROR terminal. |
 | Autoconexión y dispositivo recordado | Sí | No | Sí | Preferencias locales. |
 | UI Material 3 y sheets | Sí | Sí | Sí | Diseño adaptable con scroll. |
 | Tema sistema/claro/oscuro | Sí | Parcial | Sí | Incluye contraste de barras del sistema. |
 | Calibración | Stub | No | No | Visible como “Próximamente”. |
 
 “Parcial” significa que existe evidencia para una parte del flujo, no para todas sus variantes. La tabla debe ser conservadora.
+
+> Nota experimental (`experiment/pr2-valuable-bits`): estado optimista, coalescing ~100 ms, confirmación local sin `snapshot()` completo tras mutaciones normales, correlación BMAP estricta, drain SPP y auto-refresh de fuentes — portado/ajustado desde PR #2 **sin** `RouteTo`. Pendiente de validación en hardware antes de merge a `main`.
 
 ## Hecho hasta ahora
 

@@ -46,7 +46,7 @@ class SppTransport(
     }?.let { return }
 
     throw IOException(
-      "No se pudo abrir RFCOMM hacia ${device.address}: ${errors.joinToString("; ")}",
+      "No se pudo abrir RFCOMM: ${errors.joinToString("; ")}",
     )
   }
 
@@ -58,17 +58,17 @@ class SppTransport(
         cancelDiscovery()
       } catch (e: SecurityException) {
         // BLUETOOTH_SCAN is intentionally not requested for the bonded-only path.
-        Log.d(TAG, "Discovery cancellation skipped: ${e.message}")
+        Log.d(TAG, "Discovery cancellation skipped: ${e.javaClass.simpleName}")
       }
       sock = factory()
       sock.connect()
       socket = sock
       input = sock.inputStream
       output = sock.outputStream
-      Log.i(TAG, "Connected via $label to ${device.address}")
+      Log.i(TAG, "Connected via $label")
       Unit
     } catch (e: Exception) {
-      Log.w(TAG, "Connect failed ($label): ${e.message}")
+      Log.w(TAG, "Connect failed ($label): ${e.javaClass.simpleName}")
       try {
         sock?.close()
       } catch (_: Exception) {
@@ -81,6 +81,7 @@ class SppTransport(
     lock.withLock {
       val out = output ?: throw IOException("No conectado")
       val inp = input ?: throw IOException("No conectado")
+      discardPending(inp)
       out.write(packet)
       out.flush()
       Thread.sleep(200)
@@ -89,14 +90,21 @@ class SppTransport(
       if (first <= 0) throw IOException("Sin respuesta BMAP (timeout)")
       var data = buffer.copyOf(first)
       if (drain) {
-        val end = System.currentTimeMillis() + 500
+        val end = System.currentTimeMillis() + DRAIN_WINDOW_MS
         while (System.currentTimeMillis() < end) {
-          val n = readWithDeadline(inp, buffer, 200)
-          if (n <= 0) break
-          data += buffer.copyOf(n)
+          val remaining = end - System.currentTimeMillis()
+          val n = readWithDeadline(inp, buffer, minOf(DRAIN_POLL_MS, remaining))
+          if (n > 0) data += buffer.copyOf(n)
         }
       }
       return data
+    }
+  }
+
+  private fun discardPending(inp: InputStream) {
+    val buffer = ByteArray(4096)
+    while (inp.available() > 0) {
+      inp.read(buffer, 0, minOf(inp.available(), buffer.size))
     }
   }
 
@@ -139,6 +147,8 @@ class SppTransport(
     private const val TAG = "SppTransport"
     val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     const val RFCOMM_CHANNEL = 2
+    private const val DRAIN_WINDOW_MS = 2_000L
+    private const val DRAIN_POLL_MS = 200L
 
     @SuppressLint("DiscouragedPrivateApi")
     private fun createReflectionSocket(device: BluetoothDevice, channel: Int): BluetoothSocket {
